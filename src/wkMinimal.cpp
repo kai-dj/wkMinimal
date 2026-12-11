@@ -880,10 +880,12 @@ static void newMatch(BYTE *dd, const char *why) {
     logf("match %lu: per-match state reset (%s, DDGame %p)\n", g_matchGen, why, dd);
 }
 
+static void announceFromRender();   // in-game announcement, see below
 static int __fastcall hookWormMessage(BYTE *self, DWORD edx, void *sender, int type, int size, void *data) {
     if (type == 3) {
         BYTE *dd = *(BYTE **)(self + 0x2C);
         if (dd && dd != g_matchDD) newMatch(dd, "new DDGame");
+        announceFromRender();
     }
     if (type == 3 && g_maxDetail >= 0) {   // detail level: the water code reads [task+0x2C]+0x764C (0x505AC5)
         BYTE *dd = *(BYTE **)(self + 0x2C);
@@ -914,14 +916,15 @@ static int __fastcall hookWormMessage(BYTE *self, DWORD edx, void *sender, int t
     }
     return origWormMessage(self, edx, sender, type, size, data);
 }
-static void installResearch() {
+static bool installResearch() {
     static const BYTE pat[] = "\x6A\xFF\x68\x00\x00\x00\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x83\xEC\x14\x8B\x44\x24\x28\x53\x55\x8B\x6C\x24\x2C\x56\x57\x6A\x03\x6A\x02\x50\x55\xE8\x00\x00\x00\x00\x8B\x54\x24\x3C\x8B\x74\x24\x44\x69\xD2\x00\x00\x00\x00";
     BYTE *ctor = find("ConstructCTaskWorm", pat, "???????xx????xxxx????xxxxxxxxxxxxxxxxxxxxxx????xxxxxxxxxx????");
-    if (!ctor) return;
+    if (!ctor) return false;
     DWORD *vtable = *(DWORD **)(ctor + 0x49);
-    if (MH_CreateHook((void *)vtable[2], (void *)&hookWormMessage, (void **)&origWormMessage) == MH_OK &&
-        MH_EnableHook((void *)vtable[2]) == MH_OK)
-        logf("research: object log on (CTaskWorm::Message 0x%08lX)\n", vtable[2]);
+    if (MH_CreateHook((void *)vtable[2], (void *)&hookWormMessage, (void **)&origWormMessage) != MH_OK ||
+        MH_EnableHook((void *)vtable[2]) != MH_OK) return false;
+    logf("worm hook on (CTaskWorm::Message 0x%08lX)\n", vtable[2]);
+    return true;
 }
 
 // ---------------------------------------------------------------- lobby announcement (always on)
@@ -1015,21 +1018,12 @@ static bool installAnnounce() {
 //   it chatFifo; checked: 0x52CB17 mov eax,[esi+0x28]); world = [runtime+0x488] (WormForge: GameRuntime.world).
 //   Until 2026-12-12 wkMinimal hooked process_chat (0x52C140) instead – that one runs only while the chat is used:
 //   in one game the announcement came at frame 10189, in short games never (found with wkBallisticHistory).
-//   Queue a message (0x541130, wkRealTime: TaskMessageSend): EAX = queue, ECX = size, stack: type, data; ret 8.
-//   Chat message: type 15 (PlayerChat), 0x128 bytes = from, from, to (-1 = everybody), text[284].
-//   "from" = this machine: byte [[world+0x24]+0xD9DC] (as OnChatInput reads it).
+//   The line itself is built and sent by the game's OnChatInput (see announceTick) – no hand-made message.
 //   world+0x5CC = frame counter; world+0x7EF0 = recorded frame, -1 while a replay plays back (WormForge) – the
 //   replay already holds the line, so nothing is sent then.
-static BYTE *g_taskMessageSend = nullptr;
+static BYTE *g_onChatInput = nullptr;
 
-static void queueMessage(void *queue, DWORD type, void *data, DWORD size) {
-    // operands: %0 = EAX queue, %1 = ECX size (both changed by the call), %2 type, %3 data, %4 function.
-    // Stack order like the game's own call at 0x52BCA2: push data, push type; the callee pops both (ret 8).
-    asm volatile("push %3\n\tpush %2\n\tcall *%4"
-                 : "+a"(queue), "+c"(size) : "r"(type), "r"(data), "r"(g_taskMessageSend) : "edx", "memory", "cc");
-}
-
-extern "C" void __cdecl onProcessInput(BYTE *runtime) {
+static void announceTick(BYTE *runtime) {
     if (!runtime || readable(runtime + 0x488, 4) < 4 || readable(runtime + 0x28, 4) < 4) return;
     void *queue = *(void **)(runtime + 0x28);
     static BYTE *world0 = nullptr;
@@ -1051,14 +1045,29 @@ extern "C" void __cdecl onProcessInput(BYTE *runtime) {
     if (done || frame < 50) return;
     done = true;
     if (*(int *)(world + 0x7EF0) < 0) { logf("game: replay playback – no announcement\n"); return; }
-    BYTE *info = *(BYTE **)(world + 0x24);
-    int me = info && readable(info + 0xD9DC, 1) ? *(signed char *)(info + 0xD9DC) : 0;
-    struct { int from, from2, to; char text[284]; } msg = {me, me, -1, ""};
-    static_assert(sizeof msg == 0x128, "chat message size");
-    snprintf(msg.text, sizeof msg.text, "[wkMinimal] I'm using a research WormKit that draws hitboxes and shows what "
-             "waves and decoration hide. Not for fair games!");
-    queueMessage(queue, 15, &msg, sizeof msg);
-    logf("game: announced in game chat (frame %d, machine %d)\n", frame, me);
+    // Let the game build and send the line itself, exactly as if the player had typed it and pressed Enter
+    // (OnChatInput 0x52B730, 3.8.1: EAX = text, ECX = runtime, stack: chat queue; ret 4 – as WormForge's post_chat).
+    // Live test 2026-12-12: our own PlayerChat message in the queue arrived only from the machine whose turn it
+    // was – a client that wasn't on turn was never heard. Typed chat works at any time.
+    char text[] = "[wkMinimal] I'm using a research WormKit that draws hitboxes and shows what "
+                         "waves and decoration hide. Not for fair games!";
+    void *ring = queue;
+    BYTE *rt = runtime;
+    char *t = text;
+    asm volatile("push %2\n\tcall *%3" : "+a"(t), "+c"(rt) : "r"(ring), "r"(g_onChatInput) : "edx", "memory", "cc");
+    logf("game: announced in game chat (frame %d, via OnChatInput)\n", frame);
+}
+extern "C" void __cdecl onProcessInput(BYTE *runtime) { announceTick(runtime); }
+// Second trigger, from the worm render hook (every frame on EVERY machine). Live test 2026-12-12: ProcessInput
+// apparently runs only on the machine whose turn it is – the client announced in round 1 never, in round 2 after
+// 6.4 s (its first turn). Here the runtime comes from the global game session: [G_GAME_SESSION] + 0xA0
+// (WormForge, re/Signatures.toml + offsets.rs, MIT; 0x7A0884 in 3.8.1). Whichever trigger comes first sends.
+static BYTE **g_gameSession = nullptr;
+static void announceFromRender() {
+    if (!g_gameSession || readable((BYTE *)g_gameSession, 4) < 4) return;
+    BYTE *session = *g_gameSession;
+    if (!session || readable(session + 0xA0, 4) < 4) return;
+    announceTick(*(BYTE **)(session + 0xA0));
 }
 // ProcessInput keeps EAX (runtime) for itself: save every register, call the C function, go on in the original.
 extern "C" void hookProcessInput();
@@ -1082,12 +1091,17 @@ _hookProcessInput:
 static bool installGameAnnounce() {
     BYTE *input = find("ProcessInput", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x53\x56\x8B\xF0\x33\xDB\x39\x9E\x70\x02\x00\x00\x74\x00\x38\x9E\x90\x04\x00\x00\x75\x00\x8B\x86\x64\x02",
                        "??????xxxxxxxxxxxxx?xxxxxxx?xxxx");
-    g_taskMessageSend = find("TaskMessageSend", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x83\xE6\xFC\x8D\x4E\x04\xE8\x00\x00\x00\x00\x85\xC0\x75\x04\x5E\xC2\x08\x00\x85\xF6\x8B\x4C\x24\x08\x89\x08\x74\x12\x8B\x54\x24\x0C\x56",
-                             "??????xxxxxxx????xxxxxxxxxxxxxxxxxxxxxxx");
-    if (!input || !g_taskMessageSend) return false;
+    BYTE *gs = find("GameSession", (const BYTE *)"\x75\x49\x80\x3D\x00\x00\x00\x00\x00\x74\x29\xA1\x00\x00\x00\x00\x85\xC0\x74\x0A\x83\x78\x2C\x00\x75\x04\x33\xC0\xEB\x05\xB8\x01\x00\x00\x00\x33\xC9\x85\xC0\x0F",
+                    "xxxx????xxxx????" "xxxxxxxxxxxxxxxxxxxxxxxx");   // 40 bytes
+    // OnChatInput (pattern from wkRealTime, WTFPL; leading bytes wildcards: wkHatFun hooks it too)
+    g_onChatInput = find("OnChatInput", (const BYTE *)"\x81\xEC\x00\x00\x00\x00\x55\x56\x57\x8B\xF8\x8A\x07\x84\xC0\x8B\xF1\x0F\x84\x00\x00\x00\x00\x3C\x2F\x0F\x85\x00\x00\x00\x00\x8D\x44\x24\x40",
+                         "??????xxxxxxxxxxxxx????xxxx????xxxx");
+    if (!input || !g_onChatInput || !gs) return false;
+    g_gameSession = *(BYTE ***)(gs + 12);           // "mov eax, [G_GAME_SESSION]" – the operand is its address
+    logf("game session pointer at 0x%08lX\n", (DWORD)g_gameSession);
     if (MH_CreateHook(input, (void *)&hookProcessInput, &g_origProcessInput) != MH_OK || MH_EnableHook(input) != MH_OK)
         return false;
-    logf("in-game announcement active (ProcessInput 0x%08lX, every frame; queue 0x%08lX)\n", (DWORD)input, (DWORD)g_taskMessageSend);
+    logf("in-game announcement active (ProcessInput 0x%08lX + worm render, OnChatInput 0x%08lX)\n", (DWORD)input, (DWORD)g_onChatInput);
     return true;
 }
 
@@ -1108,7 +1122,10 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (!GetPrivateProfileIntA("General", "Enabled", 1, ini.c_str())) return TRUE;
     char logDir[MAX_PATH] = "";   // development: keep the log out of the game folder
     GetPrivateProfileStringA("General", "LogDir", dir.c_str(), logDir, sizeof logDir, ini.c_str());
-    g_log = fopen((std::string(logDir) + "\\wkMinimal.log").c_str(), "w");
+    // development (LogDir set): one log per process – two test instances share the ini and LogDir
+    bool devLog = GetPrivateProfileIntA("General", "LogPerProcess", 0, ini.c_str()) != 0;
+    std::string logName = devLog ? "\\wkMinimal-" + std::to_string(GetCurrentProcessId()) + ".log" : "\\wkMinimal.log";
+    g_log = fopen((std::string(logDir) + logName).c_str(), "w");
     char waves[16] = "", water[16] = "", buf[32] = "";
     GetPrivateProfileStringA("Water", "Waves", "all", waves, sizeof waves, ini.c_str());
     GetPrivateProfileStringA("Water", "Water", "line", water, sizeof water, ini.c_str());
@@ -1169,7 +1186,11 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     g_research = GetPrivateProfileIntA("Research", "Objects", 0, ini.c_str());
     for (int &c : g_teamColour) c = -1;
     // worm hook: finds DDGame (land classes), resets per-match state (newMatch), research log
-    if (g_research || g_landMode || g_maxDetail >= 0 || g_wormMode || g_objMode) installResearch();
+    if (!installResearch()) {   // always: the in-game announcement also runs from here – no hook, no wkMinimal
+        logf("worm hook not found – wkMinimal stays OFF (it must be able to tell other players)\n");
+        MH_DisableHook(MH_ALL_HOOKS);
+        return TRUE;
+    }
     if (g_waterMode || g_landMode || g_objMode || g_wormMode) installWaterRects();
     if (g_objMode) installObjects();
     if (g_wormMode) installDrawLocal();   // DrawRect also drives the land colour (once per frame)

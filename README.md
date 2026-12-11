@@ -81,8 +81,12 @@ No releases, no support promises – it's a playground.
   masks. In the next match `Land=flat` kept writing into the freed land bitmap of the first one, and the
   land colours were wrong. Now everything per match is reset when a new match starts.
 - **The game chat announcement could stay away**: it hung on a function that only runs while someone uses
-  the chat (in one game it came after ~3½ minutes, in short games never). It now hooks the game's input
-  step, which runs every frame, and is sent at frame 50.
+  the chat (in one game it came after ~3½ minutes, in short games never). Now it is sent one second into
+  every game (frame 50) on every machine, and the game itself builds the line – the same function that runs
+  when you type a chat line and press Enter.
+  Known gap: a client that has not had its turn yet shows the line in its own replay, but the host's replay
+  may miss it (seen in a test; on screen both lines seemed to arrive – not checked further). The lobby
+  announcement covers that case anyway.
 - Both found while building [wkBallisticHistory](https://github.com/kai-dj/wkBallisticHistory), which
   grew out of this code. If you forked wkMinimal, you probably want these two fixes too.
 
