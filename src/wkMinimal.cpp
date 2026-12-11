@@ -362,10 +362,14 @@ static void classifyLand(BYTE *pal, int used) {
     if (g_classified || !g_ddgame || used < 2) return;
     g_classified = true;
     BYTE *land = *(BYTE **)(g_ddgame + 0x20);
+    memset(g_slotKind, 0, sizeof g_slotKind);   // a new match brings a new palette and new landscape bitmaps
+    g_landSlot = -1;
+    g_landImg = nullptr;
     // soil texture (Landscape+0x90C, CBitmap: +8 data, +0x10 pitch, +0x14 w, +0x18 h, 8 bit): its pixels are the
     // slots shown at crater rims. Only slots >= the soil start count – a soil colour equal to a land colour shares
     // the (earlier) land slot and stays land.
     static bool inSoil[256];
+    memset(inSoil, 0, sizeof inSoil);
     BYTE *img = *(BYTE **)(land + 0x90C);
     if (img && readable(img, 0x20) >= 0x20) {
         BYTE *data = *(BYTE **)(img + 8);
@@ -393,6 +397,7 @@ static void classifyLand(BYTE *pal, int used) {
     // with a free slot) and point every soil texture pixel to it – once, before the first crater.
     // Land image (Landscape+0x910, CBitmap like the texture): which slots does the land itself use?
     static bool inLand[256];
+    memset(inLand, 0, sizeof inLand);
     BYTE *limg = *(BYTE **)(land + 0x910);
     bool haveLand = false;
     if (limg && readable(limg, 0x20) >= 0x20) {
@@ -439,6 +444,10 @@ static void classifyLand(BYTE *pal, int used) {
 // (not palette #3) → point those pixels to the land slot. Every few frames; logs where it happened.
 static void sweepLand() {
     if (!g_landMode || !g_classified || !g_landImg || g_landSlot < 0) return;
+    // Write only into the land bitmap the current DDGame really has (DDGame may sit at the same address in the
+    // next match before newMatch notices – then the old bitmap is freed memory).
+    BYTE *land = g_ddgame && readable(g_ddgame + 0x20, 4) >= 4 ? *(BYTE **)(g_ddgame + 0x20) : nullptr;
+    if (!land || readable(land + 0x910, 4) < 4 || *(BYTE **)(land + 0x910) != g_landImg) return;
     BYTE *data = *(BYTE **)(g_landImg + 8);
     int pitch = *(int *)(g_landImg + 0x10), w = *(int *)(g_landImg + 0x14), h = *(int *)(g_landImg + 0x18);
     if (!data || w <= 0 || h <= 0 || pitch < w) return;
@@ -546,6 +555,7 @@ static DWORD g_objLayer = 0x20000;
 struct Run { short y, x1, x2; };
 struct Shape { int ax, ay, w, h, n; Run runs[512]; };
 static std::map<DWORD, Shape *> g_shapes;
+static bool g_objPicked = false;     // object colour chosen for this match (reset by newMatch)
 typedef int(__fastcall *GetPixel_t)(void *, DWORD, int, int);
 static Shape *shapeOf(BYTE *mask, bool fill = false) {
     DWORD key = (DWORD)mask ^ (fill ? 1 : 0);
@@ -635,8 +645,7 @@ template <int N> struct ObjHook {
     static HandleMessage_t orig;
     static int __fastcall fn(BYTE *self, DWORD edx, void *sender, int type, int size, void *data) {
         if (type == 3 && g_objMode) {
-            static bool picked = false;
-            if (!picked && g_display) { picked = true; pickObjColour(); }
+            if (!g_objPicked && g_display) { g_objPicked = true; pickObjColour(); }
             if (g_objColour && drawHitbox(self)) {
                 if (N == 1 && g_craterMode && readable(self, 0x180) >= 0x180) {   // missile: launchdata +0x15C, explosion +0x0C
                     int *ex = (int *)(self + 0x15C + 0x0C);
@@ -727,14 +736,15 @@ static void findMasks(BYTE *task) {
     if (!g_ddgame) return;
     static const char *dn[] = {"dd46C(7x5@45,7)", "dd470(worm9x16)", "dd474(circle19@46,36)", "dd478(24x29@0,32)",
                                "dd47C(1px@0,0)", "dd480(1px@45,7)", "dd484(bar101x18)", "dd488(shield20x27)"};
-    for (int i = 0; i < 8; i++) g_masks[g_nMasks++] = {dn[i], *(DWORD *)(g_ddgame + 0x46C + 4 * i)};
+    g_nMasks = 0;   // findMasks runs again in every match (newMatch) – never append past the array
+    for (int i = 0; i < 8 && g_nMasks < 32; i++) g_masks[g_nMasks++] = {dn[i], *(DWORD *)(g_ddgame + 0x46C + 4 * i)};
     BYTE *land = *(BYTE **)(g_ddgame + 0x20);
     static const struct { int off; const char *n; } ln[] = {
         {0x8C, "L8C(circle)"}, {0x90, "L90(vase@104,8)"}, {0x94, "L94(bubble?@200,3)"}, {0x98, "L98(square@136,8)"},
         {0x9C, "L9C(diamond@165,6)"}, {0xA0, "LA0(@320,0)"}, {0xA4, "LA4(@256,0)"}, {0xA8, "LA8(@288,0)"},
         {0xB0, "LB0(@320,32)"}, {0xB4, "LB4(@288,32)"}, {0xB8, "LB8(dot6)"}, {0xBC, "LBC(dot5)"}, {0xC0, "LC0(dot4)"},
         {0xC4, "LC4(dot3)"}};
-    for (auto &e : ln) g_masks[g_nMasks++] = {e.n, *(DWORD *)(land + e.off)};
+    for (auto &e : ln) if (g_nMasks < 32) g_masks[g_nMasks++] = {e.n, *(DWORD *)(land + e.off)};
     if (!g_research) return;
     logf("research: DDGame %p, landscape %p, %d mask pointers\n", g_ddgame, land, g_nMasks);
     for (int i = 0; i < g_nMasks; i++) logf("  mask %-22s %08lX\n", g_masks[i].name, g_masks[i].ptr);
@@ -765,6 +775,7 @@ static void walk(BYTE *t, int depth) {
 // Worms as hitboxes: the worm's own render runs with every sprite skipped (labels etc. stay if they are not
 // sprites); the first skipped sprite tells the facing (0x40000 = faces right). Then the 9×16 mask, filled.
 static DWORD g_wormSlot[8], g_whiteSlot = 0, g_aimSlot = 0; static bool g_wormSlots = false;
+static int g_teamColour[16];   // per team: index into g_wormSlot, -1 = not seen yet (reset by newMatch)
 static void drawWorm(BYTE *w) {
     if (!g_wormSlots && g_display) {
         g_wormSlots = true;
@@ -779,7 +790,7 @@ static void drawWorm(BYTE *w) {
     if (tt && readable(tt, 0x44) >= 0x44 && *(int *)(tt + 0x20) == 10) ally = *(int *)(tt + 0x40);
     // The active worm's crosshair / bobbing arrow carry the team colour in their name (crshair[rbgypc].spr,
     // arrowdn?.spr) → remember it per team; before a team's first turn: team order.
-    static int teamColour[16] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    int *teamColour = g_teamColour;
     for (DWORD i = 0; i < g_nHidden && i < 32 && team >= 0 && team < 16; i++) {
         DWORD id = g_hidden[i] & 0xFFFF;
         const char *nm = id < 1024 ? g_spriteName[id] : nullptr;
@@ -844,7 +855,36 @@ static void drawWorm(BYTE *w) {
     }
 }
 
+// ---------------------------------------------------------------- per-match reset
+// Everything above that points into a match (DDGame, landscape bitmaps, render queue, collision masks) or depends
+// on its palette (slot choices) belongs to ONE match. W:A frees all of it when the match ends; the lobby after a
+// game can start the next one. Before 2026-12-12 wkMinimal kept the first match's pointers: in the 2nd match of a
+// session sweepLand() wrote into the freed land bitmap of the 1st (crash or silent memory damage) and the land
+// colours were wrong. Found while building wkBallisticHistory (same code base).
+// Trigger: a worm of another DDGame (worm +0x2C) is drawn, or the frame counter of the game starts over
+// (ProcessInput, see the in-game announcement) – DDGame may sit at the same address again; until then
+// sweepLand() checks that its bitmap still belongs to the current DDGame.
+static DWORD g_matchGen = 0;
+static BYTE *g_matchDD = nullptr;
+static void newMatch(BYTE *dd, const char *why) {
+    g_matchGen++;
+    g_matchDD = dd;
+    g_ddgame = nullptr; g_nMasks = 0;              // findMasks searches again
+    g_classified = false; g_landImg = nullptr; g_landSlot = -1;
+    memset(g_slotKind, 0, sizeof g_slotKind);
+    g_queue = nullptr;                             // the old match's render queue; DrawRect sets the new one
+    for (auto &[key, sh] : g_shapes) delete sh;    // collision masks are the match's objects
+    g_shapes.clear();
+    g_objPicked = false; g_wormSlots = false;      // palette slots: new palettes
+    for (int &c : g_teamColour) c = -1;
+    logf("match %lu: per-match state reset (%s, DDGame %p)\n", g_matchGen, why, dd);
+}
+
 static int __fastcall hookWormMessage(BYTE *self, DWORD edx, void *sender, int type, int size, void *data) {
+    if (type == 3) {
+        BYTE *dd = *(BYTE **)(self + 0x2C);
+        if (dd && dd != g_matchDD) newMatch(dd, "new DDGame");
+    }
     if (type == 3 && g_maxDetail >= 0) {   // detail level: the water code reads [task+0x2C]+0x764C (0x505AC5)
         BYTE *dd = *(BYTE **)(self + 0x2C);
         if (dd && readable(dd + 0x764C, 4) >= 4 && *(int *)(dd + 0x764C) > g_maxDetail) {
@@ -970,15 +1010,16 @@ static bool installAnnounce() {
 // normal chat line from this player – the same message the game builds when you type something and press Enter
 // (OnChatInput 0x52B730, 3.8.1). It goes through the game's own message queue, so every player sees it and it is
 // part of the replay.
-//   Game input, once per frame (0x52C140, 3.8.1): __stdcall(runtime, chat queue), ret 8. The chat queue is
-//   runtime+0x28 (wkRealTime calls it chatFifo); world = [runtime+0x488] (WormForge: GameRuntime.world).
+//   ProcessInput (0x5305E0, 3.8.1; EAX = game runtime, no stack arguments – WormForge PROCESS_INPUT) runs every
+//   frame of a match, right before W:A collects the local input. The chat queue is runtime+0x28 (wkRealTime calls
+//   it chatFifo; checked: 0x52CB17 mov eax,[esi+0x28]); world = [runtime+0x488] (WormForge: GameRuntime.world).
+//   Until 2026-12-12 wkMinimal hooked process_chat (0x52C140) instead – that one runs only while the chat is used:
+//   in one game the announcement came at frame 10189, in short games never (found with wkBallisticHistory).
 //   Queue a message (0x541130, wkRealTime: TaskMessageSend): EAX = queue, ECX = size, stack: type, data; ret 8.
 //   Chat message: type 15 (PlayerChat), 0x128 bytes = from, from, to (-1 = everybody), text[284].
 //   "from" = this machine: byte [[world+0x24]+0xD9DC] (as OnChatInput reads it).
-//   world+0x5CC = frame counter (first input call ~frame 49); world+0x7EF0 = recorded frame, -1 while a replay plays back (WormForge) – the
+//   world+0x5CC = frame counter; world+0x7EF0 = recorded frame, -1 while a replay plays back (WormForge) – the
 //   replay already holds the line, so nothing is sent then.
-typedef void(__stdcall *GameInput_t)(BYTE *runtime, void *queue);
-static GameInput_t origGameInput = nullptr;
 static BYTE *g_taskMessageSend = nullptr;
 
 static void queueMessage(void *queue, DWORD type, void *data, DWORD size) {
@@ -988,22 +1029,26 @@ static void queueMessage(void *queue, DWORD type, void *data, DWORD size) {
                  : "+a"(queue), "+c"(size) : "r"(type), "r"(data), "r"(g_taskMessageSend) : "edx", "memory", "cc");
 }
 
-static void __stdcall hookGameInput(BYTE *runtime, void *queue) {
-    origGameInput(runtime, queue);
+extern "C" void __cdecl onProcessInput(BYTE *runtime) {
+    if (!runtime || readable(runtime + 0x488, 4) < 4 || readable(runtime + 0x28, 4) < 4) return;
+    void *queue = *(void **)(runtime + 0x28);
     static BYTE *world0 = nullptr;
     static int lastFrame = 0;
     static bool done = false;
-    BYTE *world = readable(runtime + 0x488, 4) >= 4 ? *(BYTE **)(runtime + 0x488) : nullptr;
+    BYTE *world = *(BYTE **)(runtime + 0x488);
     if (!world || readable(world, 0x7EF4) < 0x7EF4 || !queue) return;
     int frame = *(int *)(world + 0x5CC);
+    static DWORD genAtStart = 0;
     if (world != world0 || frame < lastFrame) {   // a new game (or a new replay)
+        // Reset only if the worm hook has not done it since the last game started (DDGame at the same address).
+        if (world0 && g_matchGen == genAtStart) newMatch(g_matchDD, "game restarted");
+        genAtStart = g_matchGen;
         world0 = world; done = false;
         logf("game: started (frame %d, recorded frame %d)\n", frame, *(int *)(world + 0x7EF0));
     }
     lastFrame = frame;
-    // Send at the first input call of a game: that is when the game itself first accepts typed chat (about
-    // frame 49 in a test; the next call came only at frame 234, so a fixed "wait N frames" can miss it).
-    if (done || frame < 1) return;
+    // Send after a second of the match (frame 50, like WormForge), once every machine is in it.
+    if (done || frame < 50) return;
     done = true;
     if (*(int *)(world + 0x7EF0) < 0) { logf("game: replay playback – no announcement\n"); return; }
     BYTE *info = *(BYTE **)(world + 0x24);
@@ -1015,16 +1060,34 @@ static void __stdcall hookGameInput(BYTE *runtime, void *queue) {
     queueMessage(queue, 15, &msg, sizeof msg);
     logf("game: announced in game chat (frame %d, machine %d)\n", frame, me);
 }
+// ProcessInput keeps EAX (runtime) for itself: save every register, call the C function, go on in the original.
+extern "C" void hookProcessInput();
+extern "C" void *g_origProcessInput;
+void *g_origProcessInput = nullptr;
+asm(R"(
+.intel_syntax noprefix
+.globl _hookProcessInput
+_hookProcessInput:
+    pushfd
+    pushad
+    push eax
+    call _onProcessInput
+    add  esp, 4
+    popad
+    popfd
+    jmp  dword ptr [_g_origProcessInput]
+.att_syntax
+)");
 
 static bool installGameAnnounce() {
-    BYTE *input = find("GameInput", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x53\x55\x8B\xAC\x24\x40\x04\x00\x00\x8B\x85\x88\x04\x00\x00\x8B\x08\x8B\x51\x04\x8B\x02\x8B\x11\x56\x89\x44\x24\x28\x8B\x42\x14\x33\xF6",
-                       "??????xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+    BYTE *input = find("ProcessInput", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x53\x56\x8B\xF0\x33\xDB\x39\x9E\x70\x02\x00\x00\x74\x00\x38\x9E\x90\x04\x00\x00\x75\x00\x8B\x86\x64\x02",
+                       "??????xxxxxxxxxxxxx?xxxxxxx?xxxx");
     g_taskMessageSend = find("TaskMessageSend", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x83\xE6\xFC\x8D\x4E\x04\xE8\x00\x00\x00\x00\x85\xC0\x75\x04\x5E\xC2\x08\x00\x85\xF6\x8B\x4C\x24\x08\x89\x08\x74\x12\x8B\x54\x24\x0C\x56",
                              "??????xxxxxxx????xxxxxxxxxxxxxxxxxxxxxxx");
     if (!input || !g_taskMessageSend) return false;
-    if (MH_CreateHook(input, (void *)&hookGameInput, (void **)&origGameInput) != MH_OK || MH_EnableHook(input) != MH_OK)
+    if (MH_CreateHook(input, (void *)&hookProcessInput, &g_origProcessInput) != MH_OK || MH_EnableHook(input) != MH_OK)
         return false;
-    logf("in-game announcement active (input 0x%08lX, queue 0x%08lX)\n", (DWORD)input, (DWORD)g_taskMessageSend);
+    logf("in-game announcement active (ProcessInput 0x%08lX, every frame; queue 0x%08lX)\n", (DWORD)input, (DWORD)g_taskMessageSend);
     return true;
 }
 
@@ -1104,7 +1167,9 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         g_craterMode = GetPrivateProfileIntA("Objects", "Crater", 1, ini.c_str());
         logf("wkMinimal – Objects=%s ObjectColour=%06lX Layer=%lX Crater=%d\n", m, rgb, g_objLayer, g_craterMode); }
     g_research = GetPrivateProfileIntA("Research", "Objects", 0, ini.c_str());
-    if (g_research || g_landMode || g_maxDetail >= 0 || g_wormMode) installResearch();   // worm hook: finds DDGame (land classes) + research log
+    for (int &c : g_teamColour) c = -1;
+    // worm hook: finds DDGame (land classes), resets per-match state (newMatch), research log
+    if (g_research || g_landMode || g_maxDetail >= 0 || g_wormMode || g_objMode) installResearch();
     if (g_waterMode || g_landMode || g_objMode || g_wormMode) installWaterRects();
     if (g_objMode) installObjects();
     if (g_wormMode) installDrawLocal();   // DrawRect also drives the land colour (once per frame)

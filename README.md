@@ -27,7 +27,7 @@ It only talks in the game room (as "greentext", like wkTerrainSync's version lin
 WormNET channels.
 
 A lobby line can scroll by unseen when everyone clicks ready fast. So wkMinimal **also says it once in
-the game itself**, about a second after the start, as a normal chat line from you:
+the game itself**, one second after the start (frame 50), as a normal chat line from you:
 
 > *[wkMinimal] I'm using a research WormKit that draws hitboxes and shows what waves and decoration
 > hide. Not for fair games!*
@@ -48,7 +48,8 @@ this for.
 
 > Tested in a WormNET game room (announcement when entering the room ✓) and in an offline game (game
 > chat line ✓, also in the replay). The re-announcement when a player joins and the game chat line in an
-> online game are not tested yet.
+> online game are not tested yet. Before 2026-12-12 the game chat line could fail to appear – see
+> [Changes](#changes).
 
 ## Status
 
@@ -71,6 +72,19 @@ worm, parachute/jetpack states have no minimal indicator, mine fuse number is lo
 [wkHatFun](https://github.com/kai-dj/wkHatFun) disappear with the worm sprites.
 
 No releases, no support promises – it's a playground.
+
+## Changes
+
+**2026-12-12 – fix, please update:**
+- **Possible crash / memory damage in the 2nd match of a session** (e.g. after the lobby that follows a
+  game): wkMinimal kept pointers into the first match – the land bitmap, the render queue, the collision
+  masks. In the next match `Land=flat` kept writing into the freed land bitmap of the first one, and the
+  land colours were wrong. Now everything per match is reset when a new match starts.
+- **The game chat announcement could stay away**: it hung on a function that only runs while someone uses
+  the chat (in one game it came after ~3½ minutes, in short games never). It now hooks the game's input
+  step, which runs every frame, and is sent at frame 50.
+- Both found while building [wkBallisticHistory](https://github.com/kai-dj/wkBallisticHistory), which
+  grew out of this code. If you forked wkMinimal, you probably want these two fixes too.
 
 ## Building and installing
 
