@@ -19,23 +19,22 @@
 #include <cstring>
 #include <string>
 #include "MinHook.h"
+#include "wk/announce.h"
+#include "wk/ini.h"
+#include "wk/log.h"
+#include "wk/mem.h"
+#include "wk/scan.h"
+#include <algorithm>
+#include <deque>
 #include <map>
 #include <set>
 #include <vector>
 #include <ctype.h>
 #include <math.h>
-#include <string>
 
 // ---------------------------------------------------------------- settings & log
-static FILE *g_log = nullptr;
-static void logf(const char *fmt, ...) {
-    if (!g_log) return;
-    va_list ap;
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fflush(g_log);
-}
+using wk::logf;
+using wk::readable;
 
 extern "C" {
 DWORD g_waveSprite = 0x26C;      // sprite id (low 16 bits) of the water waves
@@ -66,6 +65,7 @@ static DWORD g_holeColour = 0x282828;   // [Land] HoleColour: colours of the soi
 static BYTE *g_ddgame = nullptr;        // found from a worm's task (see findDDGame)
 static BYTE g_slotKind[256];            // 0 = unknown, 1 = land, 2 = hole texture (from the landscape bitmaps)
 static bool g_classified = false;
+static std::string g_iniPath, g_dllDir;
 static int g_maxDetail = -1;         // [Display] MaxDetail: clamp the detail level (DDGame+0x764C, 0..5); -1 = off
 static int g_landSlot = -1;          // a pure land slot (LandColour) for pixels that became land (girders, arrows)
 static BYTE *g_landImg = nullptr;    // Landscape+0x910
@@ -227,22 +227,11 @@ _hideSprite14:
 )");
 
 // ---------------------------------------------------------------- pattern search
-static BYTE *g_base = nullptr;
+static const BYTE *g_base = nullptr;
 static DWORD g_size = 0;
 
-static BYTE *find(const char *name, const BYTE *pat, const char *mask, BYTE *from = nullptr) {
-    size_t n = strlen(mask);
-    BYTE *p = from ? from : g_base;
-    for (; p + n < g_base + g_size; p++) {
-        size_t k = 0;
-        while (k < n && (mask[k] == '?' || p[k] == pat[k])) k++;
-        if (k == n) {
-            logf("pattern %-16s at 0x%08lX\n", name, (DWORD)p);
-            return p;
-        }
-    }
-    logf("pattern %-16s NOT FOUND\n", name);
-    return nullptr;
+static inline BYTE *find(const char *name, const BYTE *pat, const char *mask, const BYTE *from = nullptr) {
+    return wk::scanPatternPtr(name, pat, mask, from);
 }
 
 // ---------------------------------------------------------------- install
@@ -296,13 +285,6 @@ static DWORD __fastcall hookLoadTerrainSprite(DWORD display, DWORD edx, int pale
     g_loadingFile = prev;
     logf("terrain sprite %s → id %d (0x%X)\n", fileName ? fileName : "(null)", id, id);
     return ok;
-}
-
-static size_t readable(const BYTE *p, size_t n) {
-    MEMORY_BASIC_INFORMATION m;
-    if (!VirtualQuery(p, &m, sizeof m) || m.State != MEM_COMMIT || (m.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return 0;
-    size_t left = (const BYTE *)m.BaseAddress + m.RegionSize - p;
-    return left < n ? left : n;
 }
 
 static bool endsWith(const char *s, const char *suffix) {
@@ -404,13 +386,44 @@ _drawPolyline:
 // One zig-zag polyline (aik: lines "/", bottom left → top right): down-left along a 45° hatch line, 1 spacing along the bottom (deep, off
 // screen), up-left along the next hatch line, 1 spacing along the water line (drawn there anyway) …
 // Sent in chunks of ≤ 128 points (the render queue is a fixed buffer; a too big command is dropped).
-static void drawHatch(void *scene, int x1, int x2, int water, DWORD colour) {
-    if (!g_drawPolyline || g_hatchSpacing < 2) return;
-    const int s = g_hatchSpacing << 16, d = g_hatchDepth << 16;
+// Render budget (side quest, 2026-12-12/13): the queue holds 65 220 bytes per picture, a polyline costs 0x1C + 12 per
+// point, and when it is full, later commands are silently dropped – W:A's own worms and labels included. So everything
+// optional is drawn through a Budget: it knows how much may still go in and refuses the rest.
+struct Budget {
+    int free = 0, cmds = 0, skipped = 0;
+    bool take(int points) {
+        int bytes = 0x1C + 12 * points;
+        if (bytes > free || cmds <= 0) { skipped += bytes; return false; }
+        free -= bytes; cmds--; return true;
+    }
+};
+static inline int qFreeOf(void *q) { return q ? ((int *)q)[0] : 0; }        // free bytes (counts down)
+static inline int qCountOf(void *q) { return q ? ((int *)q)[0x4001] : 0; }  // commands (hard cap 0x800)
+// Visible part of the world: camera centre DDGame+0x8CEC/+0x8CF0 (16.16), view size in pixels DDGame+0x77AC/+0x77B0
+// (WormForge offsets.rs, GameWorld = our DDGame; water level +0x5E0 matches). Plus a margin, also in case a zoom
+// module shows more than that. (First try 2026-12-13 used display +0x3560/+0x3564 – that is half the screen size,
+// not the camera: the "visible" box stayed around 0,0 and the hatching vanished.)
+static int g_viewMargin = 64;
+static bool viewport(int &x0, int &y0, int &x1, int &y1) {
+    BYTE *dd = g_ddgame;
+    if (!dd || readable(dd + 0x77AC, 8) < 8 || readable(dd + 0x8CEC, 8) < 8) return false;
+    int cx = *(int *)(dd + 0x8CEC) >> 16, cy = *(int *)(dd + 0x8CF0) >> 16, w = *(int *)(dd + 0x77AC), h = *(int *)(dd + 0x77B0);
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    x0 = cx - w / 2 - g_viewMargin; y0 = cy - h / 2 - g_viewMargin; x1 = cx + w / 2 + g_viewMargin; y1 = cy + h / 2 + g_viewMargin;
+    {   static DWORD gen = 0xFFFFFFFF; extern DWORD g_matchGenPublic; static int n = 0, calls = 0;
+        if (gen != g_matchGenPublic || n < 3) { if (gen != g_matchGenPublic) n = 0; gen = g_matchGenPublic; n++;
+            logf("view: centre %d,%d size %dx%d -> %d..%d, %d..%d\n", cx, cy, w, h, x0, x1, y0, y1); } }
+    return true;
+}
+// depth = how far the zig-zag reaches below the water line (16.16): the bottom of the screen when it is known.
+static void drawHatch(void *scene, int x1, int x2, int water, int d, DWORD colour, Budget &b) {
+    if (!g_drawPolyline || g_hatchSpacing < 2 || d <= 0) return;
+    const int s = g_hatchSpacing << 16;
     static int32_t pts[128 * 3];
     int n = 0, x = x1 - (x1 % s), top = 1;   // grid fixed in world coordinates: no crawling
+    bool ok = true;
     auto put = [&](int px, int py) {
-        if (n == 128) { drawPolyline(scene, n, pts, colour); pts[0] = pts[3 * 127]; pts[1] = pts[3 * 127 + 1]; n = 1; }
+        if (n == 128) { if (ok) ok = b.take(n); if (ok) drawPolyline(scene, n, pts, colour); pts[0] = pts[3 * 127]; pts[1] = pts[3 * 127 + 1]; n = 1; }
         pts[3 * n] = px; pts[3 * n + 1] = py; pts[3 * n + 2] = 0; n++;
     };
     put(x, water);
@@ -419,7 +432,7 @@ static void drawHatch(void *scene, int x1, int x2, int water, DWORD colour) {
         else     { put(x + s, water); put(x + 2 * s, water); x += 2 * s; }
         top = !top;
     }
-    if (n > 1) drawPolyline(scene, n, pts, colour);
+    if (n > 1 && ok && b.take(n)) drawPolyline(scene, n, pts, colour);
 }
 
 // ---------------------------------------------------------------- flat land
@@ -489,6 +502,41 @@ static void classifyLand(BYTE *pal, int used) {
         }
     }
     if (haveLand) g_landImg = limg;
+    // Ghost land (aik 2026-12-13, glitch: grey land where worms fall through): some maps hold image pixels that are
+    // NOT land – the game draws them dark/black (cave backdrop), collision lives in its own 1-bit mask
+    // (Landscape+0x914, PX "BitMask"). Palette recolouring cannot see that, so such pixels are cleared (0 = no
+    // land in the picture) – display only, collision untouched. Bit order is checked both ways (fewer misses wins).
+    if (haveLand) {
+        BYTE *mk = *(BYTE **)(land + 0x914);
+        if (mk && readable(mk, 0x20) >= 0x20) {
+            BYTE *md = *(BYTE **)(mk + 8);
+            int mp = *(int *)(mk + 0x10), mw = *(int *)(mk + 0x14), mh = *(int *)(mk + 0x18), depth = *(int *)(mk + 0xC);
+            BYTE *data = *(BYTE **)(limg + 8);
+            int pitch = *(int *)(limg + 0x10), w = *(int *)(limg + 0x14), h = *(int *)(limg + 0x18);
+            logf("land: collision mask %dx%d pitch %d depth %d (image %dx%d)\n", mw, mh, mp, depth, w, h);
+            if (md && depth == 1 && mw == w && mh == h && mp * 8 >= w && readable(md, (size_t)mp * mh) >= (size_t)mp * mh) {
+                long nImg = 0, missMsb = 0, missLsb = 0, bitNoImg = 0;
+                for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                    BYTE b = md[y * mp + (x >> 3)];
+                    bool msb = b & (0x80 >> (x & 7)), lsb = b & (1 << (x & 7));
+                    if (data[y * pitch + x]) { nImg++; if (!msb) missMsb++; if (!lsb) missLsb++; }
+                    else if (msb || lsb) bitNoImg++;
+                }
+                bool useMsb = missMsb <= missLsb;
+                long miss = useMsb ? missMsb : missLsb;
+                logf("land: %ld image pixels, without collision: %ld (msb) / %ld (lsb) -> %s; collision (either order) without image: %ld\n",
+                     nImg, missMsb, missLsb, useMsb ? "msb" : "lsb", bitNoImg);
+                if (miss > 0 && miss < nImg / 2) {   // a sane mask: clear the ghost pixels
+                    for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) {
+                        BYTE b = md[y * mp + (x >> 3)];
+                        bool on = useMsb ? (b & (0x80 >> (x & 7))) : (b & (1 << (x & 7)));
+                        if (!on) data[y * pitch + x] = 0;
+                    }
+                    logf("land: %ld ghost pixels (no collision) cleared from the picture\n", miss);
+                }
+            }
+        }
+    }
     for (int i = 1; i < 256 && g_landSlot < 0; i++) if (haveLand && inLand[i] && !inSoil[i] && g_slotKind[i] == 1) g_landSlot = i;
     int soilSlot = -1, shared = 0;
     for (int i = 1; i < 256; i++) if (inSoil[i]) { if (haveLand && inLand[i]) shared++; else if (soilSlot < 0) soilSlot = i; }
@@ -530,18 +578,32 @@ static void sweepLand() {
     BYTE *data = *(BYTE **)(g_landImg + 8);
     int pitch = *(int *)(g_landImg + 0x10), w = *(int *)(g_landImg + 0x14), h = *(int *)(g_landImg + 0x18);
     if (!data || w <= 0 || h <= 0 || pitch < w) return;
+    // The picture follows the collision mask (aik 2026-12-13: "frayed" land): Landscape+0x914, 1 bit per pixel,
+    // LSB first, pitch = width/8 (checked against a whole match). Mask set → land slot, not set → 0 (nothing).
+    // Why: the game paints crater rims with its soil texture – partly ON land that stays solid (6 016 pixels in aik's
+    // replay), mostly where the land is gone (~49 000) – and some maps hold image pixels without collision. Recolouring
+    // palette slots cannot separate those; the mask can. Display only: the game's logic uses the mask (masks of
+    // Land=flat and Land=normal bit-identical after a whole replay).
+    BYTE *mk = readable(land + 0x914, 4) >= 4 ? *(BYTE **)(land + 0x914) : nullptr;
+    BYTE *md = mk && readable(mk, 0x20) >= 0x20 ? *(BYTE **)(mk + 8) : nullptr;
+    int mp = md ? *(int *)(mk + 0x10) : 0;
+    bool useMask = md && *(int *)(mk + 0xC) == 1 && *(int *)(mk + 0x14) == w && *(int *)(mk + 0x18) == h && mp * 8 >= w;
     int n = 0, x1 = w, y1 = h, x2 = -1, y2 = -1;
+    const BYTE ls = (BYTE)g_landSlot;
     for (int y = 0; y < h; y++) {
         BYTE *row = data + y * pitch;
+        const BYTE *mrow = useMask ? md + y * mp : nullptr;
         for (int x = 0; x < w; x++) {
-            BYTE v = row[x];
-            if (!v || g_slotKind[v]) continue;
-            row[x] = (BYTE)g_landSlot; n++;
+            BYTE v = row[x], want;
+            if (mrow) want = (mrow[x >> 3] >> (x & 7)) & 1 ? ls : 0;
+            else { if (!v || g_slotKind[v]) continue; want = ls; }   // no mask: only new land in sprite colours
+            if (v == want) continue;
+            row[x] = want; n++;
             x1 = x < x1 ? x : x1; x2 = x > x2 ? x : x2; y1 = y < y1 ? y : y1; y2 = y > y2 ? y : y2;
         }
     }
     static int logged = 0;
-    if (n && logged++ < 40) logf("land: %d new land pixels (sprite colours) at %d,%d..%d,%d -> slot %d\n", n, x1, y1, x2, y2, g_landSlot);
+    if (n && logged++ < 40) logf("land: %d pixels set to the collision mask (%s) at %d,%d..%d,%d\n", n, useMask ? "mask" : "no mask: sprite colours only", x1, y1, x2, y2);
 }
 
 static void flattenLand() {
@@ -580,9 +642,18 @@ static int g_water = 0;           // water level (16.16) of the current frame, 0
 static bool g_frontStrip = false; // the 0x20001 strip came this frame → detail >= 1
 static const int STRIP = 44 << 16;
 void queuePeek();   // render demo, see below
+// Render passes: the sky rect (layer 0x1B0000) comes once per picture (wkBallisticHistory) → pass counter.
+static DWORD g_pass = 0;
+// Hatching is not drawn here any more but in the extras pass (see "render budget"): here we only remember where the
+// water is. (Before 2026-12-13 the hatching covered the whole water rect, x −2046..3966, plus 1000 px depth:
+// ~1400 points ≈ 17 KB of the 65 KB render queue, every frame.)
+static int g_hatchWater = 0, g_hatchX1 = 0, g_hatchX2 = 0; static DWORD g_hatchCol = 0, g_hatchPass = 0;
+static void installDrawScaled();
 static void __fastcall hookDrawRect(void *q, int edx, DWORD layer, int x1, int y1, int x2, int y2, DWORD colour) {
     static int logged = 0;
     g_queue = q;
+    if (layer == 0x1B0000) g_pass++;
+    installDrawScaled();   // on-screen notes: needs the display (known once sprites are loaded)
     queuePeek();
     if (g_research) {   // research: distinct (layer, colour) of DrawRect calls
         static DWORD seen[64]; static int ns = 0;
@@ -604,7 +675,7 @@ static void __fastcall hookDrawRect(void *q, int edx, DWORD layer, int x1, int y
     if (g_waterMode == 2) {
         DWORD c = g_lineColour ? g_lineColour : colour;
         origDrawRect(q, 0, g_lineLayer, x1, water, x2, water + (g_lineWidth << 16), c);
-        if (g_hatch) drawHatch(q, x1, x2, water, g_hatchColour ? g_hatchColour : c);
+        if (g_hatch) { g_hatchWater = water; g_hatchX1 = x1; g_hatchX2 = x2; g_hatchCol = g_hatchColour ? g_hatchColour : c; g_hatchPass = g_pass; }
     }
 }
 static void installWaterRects() {
@@ -672,9 +743,78 @@ static int g_craterMode = 1;   // [Objects] Crater=1: 1-px circle of the explosi
 // Explosion preview rings as polylines (one render command, or 16 for dashed – the render queue holds ~0x800).
 // Solid = active danger (flying projectile, triggered mine, drum about to go off), dashed = passive potential
 // (oil drum, mine waiting). Radius = explosion power for now (to be checked against real craters).
-static void ring(int cx, int cy, int r, DWORD colour, int style) {   // style 0 solid, 1 dashed, 2 dotted
-    if (!g_queue || !g_drawPolyline || r <= 0 || r > 400) return;
-    const int N = style == 2 ? 48 : 32;
+// Double Damage (3.8.1, Ghidra 2026-12-13): the utility toggles bit 4 (0x10) of the team's flag word
+// DDGame+0x4628+team·0x51C (FireFinal type 4 / 0x13 → 0x51E8C0; neighbours: bit 0 low gravity, 1 fast walk, 2 laser
+// sight, 3 invisibility, 5 crate spy). At the start of that team's turn (0x55FDA0) – or at once when used mid-turn
+// (0x55DD58) – the game sets the GLOBAL multiplier DDGame+0x5F0 = 2; turn end puts it back to 1 (0x55C205, 0x5607FD).
+// The weapon's numbers stay as they are: the multiplier is applied when something explodes – crater radius
+// (0x506120: landscape vtable+8 gets 0x5F0 · size), worm damage (CTaskWorm::Message 0x510B40: 0x5F0 · damage after the
+// distance falloff), push reach of objects (0x4FF390: (0x5F0 · size + 2) · 2 px; 0x5506F0: (0x5F0 · size + 1) · 4 px),
+// close-combat hits (0x51DCF0) and the CPU's damage estimate (0x54A130). Global = for this turn EVERYTHING that blows
+// up is doubled: also mines and oil drums, whoever placed them.
+static int dmgMult() {
+    if (!g_ddgame || readable(g_ddgame + 0x5F0, 4) < 4) return 1;
+    int m = *(int *)(g_ddgame + 0x5F0);
+    return m >= 1 && m <= 4 ? m : 1;
+}
+static void ringRaw(int cx, int cy, int r, DWORD colour, int style);
+// Three radii per explosion of size s (3.8.1, 2026-12-13), m = Double Damage multiplier:
+//  - damage + push: CGameTask 0x4FF390 – R = (m·s + 2) · 2 px, EUCLIDEAN distance to the object's centre (DDGame+0x5C4 =
+//    0x5755D0/0x575590, both normalise the vector); amount = s · (R − d) / R, added to the object's +0xD4 (= damage taken,
+//    the worm multiplies it by m again in CTaskWorm::Message), push ∝ the same amount. Same R for damage and push.
+//  - hole: landscape vtable+8 0x57C820 with m·s: ≤ 100 one of 16 stamps (radius ≈ m·s + 5 incl. the rim), > 100 a circle.
+//  - 0x5506F0 (Manhattan, (m·s + 1) · 4 px) pushes something with position at +0x40/+0x44 – not a CGameTask, probably
+//    visual particles; not drawn.
+// Main ring = the hole (what the land loses, aik 2026-12-13). Ctrl+R ([Objects] KeyRings) adds the damage + push area
+// as a dashed ring around it (about twice as far).
+static int g_ringsExtra = 0;
+// Hole radius for size m·s, measured in the collision mask (Landscape+0x914) after a whole match (aik's replay
+// 2026-12-13 19.18.15): size 50 → 49, 60 → 62, 90 → 87, 100 → 100. The +8 stamps are the hole GROWN by 5 px (the
+// rim the game paints dark, without collision) → hole = half the stamp − 5; the 16 stamps make it jump in ~6-px steps.
+static int craterRadius(int ms) {
+    if (ms > 100) return std::min(ms, 200);
+    BYTE *land = g_ddgame && readable(g_ddgame + 0x20, 4) >= 4 ? *(BYTE **)(g_ddgame + 0x20) : nullptr;
+    int k = std::clamp(ms, 0, 100) * 15 / 100;
+    BYTE *st = land && readable(land + 8 + 4 * k, 4) >= 4 ? *(BYTE **)(land + 8 + 4 * k) : nullptr;
+    if (st && readable(st + 0x14, 4) >= 4 && *(int *)(st + 0x14) > 10 && *(int *)(st + 0x14) < 500) return *(int *)(st + 0x14) / 2 - 5;
+    return ms;
+}
+static int damageRadius(int size) { return (dmgMult() * size + 2) * 2; }
+// Explosion ring for size s: the hole; Double Damage = 2-px line (r and r+1) so the state shows.
+// dmgStyle: how the Ctrl+R damage ring is drawn (1 dashed; resting mines/drums: 0 solid in their dim colour – aik).
+static void ring(int cx, int cy, int size, DWORD colour, int style, int dmgStyle = 1) {
+    int m = dmgMult(), R = craterRadius(m * size);
+    ringRaw(cx, cy, R, colour, style);
+    if (m > 1) ringRaw(cx, cy, R + 1, colour, style);
+    if (g_ringsExtra) { int Rd = damageRadius(size); ringRaw(cx, cy, Rd, colour, dmgStyle); if (m > 1) ringRaw(cx, cy, Rd + 1, colour, dmgStyle); }
+}
+// Colours for objects at rest (aik 2026-12-13): waiting mines / cold drums get solid rings in a darker red instead of
+// dashed ones (many dashed rings made the picture restless and cost much budget); dud mines are drawn just a little
+// lighter than the land, without any ring.
+static DWORD nearestSlot(DWORD rgb);
+static DWORD g_restRGB = 0x0A2476, g_restCol = 0, g_dudCol = 0;
+static void restColours() {
+    static DWORD gen = 0xFFFFFFFF; extern DWORD g_matchGenPublic;
+    if (gen == g_matchGenPublic || !g_display) return;
+    gen = g_matchGenPublic;
+    g_restCol = nearestSlot(g_restRGB);
+    DWORD l = g_landColour, d = 0;
+    for (int sh = 0; sh < 24; sh += 8) d |= (DWORD)std::min(255, (int)(l >> sh & 0xFF) + 0x20) << sh;
+    g_dudCol = nearestSlot(d);
+    logf("colours: resting rings slot %lu, dud mines slot %lu (land %06lX -> %06lX)\n", g_restCol, g_dudCol, l, d);
+    for (int k = 1; k <= 2; k++) { BYTE *pal = *(BYTE **)(g_display + 0x311C + 4 * k);   // dark reds on offer
+        if (pal && readable(pal, 0x710) >= 0x710) { int used = *(short *)(pal + 0x606); char line[600]; int q = 0;
+            for (int i = 0; i < used && i < 256 && q < 560; i++) { BYTE sl = pal[0x608 + i]; DWORD c = *(DWORD *)(pal + 4 + 4 * sl) & 0xFFFFFF;
+                int r = c & 0xFF, g = c >> 8 & 0xFF, b = c >> 16; if (r > 2 * g + 10 && r > 2 * b + 10 && r < 0xC0) q += sprintf(line + q, "%d:%02X%02X%02X ", sl, r, g, b); }
+            logf("colours: palette #%d dark reds (slot:RRGGBB) %s\n", k, q ? line : "-"); } }
+    for (int k = 1; k <= 2; k++) { BYTE *pal = *(BYTE **)(g_display + 0x311C + 4 * k);
+        if (pal && readable(pal, 0x710) >= 0x710 && g_restCol < 256) logf("colours: palette #%d slot %lu = %06lX (resting, wanted %06lX)\n", k, g_restCol, *(DWORD *)(pal + 4 + 4 * g_restCol) & 0xFFFFFF, g_restRGB); }
+}
+static void ringRaw(int cx, int cy, int r, DWORD colour, int style) {   // style 0 solid, 1 dashed, 2 dotted
+    if (!g_queue || !g_drawPolyline || r <= 0 || r > 1000) return;
+    // points: solid rings adapt to their size (a point every ~6 px, 12..32) – small rings were as expensive as big
+    // ones; dashed/dotted keep their fixed pattern
+    const int N = style == 2 ? 48 : style == 1 ? 32 : std::clamp((int)(r * 6.2832 / 6), 12, 32);
     int32_t pts[(48 + 1) * 3];
     for (int i = 0; i <= N; i++) {
         double a = 2 * 3.14159265358979 * i / N;
@@ -696,7 +836,7 @@ static void ring(int cx, int cy, int r, DWORD colour, int style) {   // style 0 
 // (counted at message 0x18 = turn end). A gap of > 3 frames (object gone, address reused) starts a new segment.
 //   Length = frames of tail shown per segment (0 = whole), Keep = turn | turns:N | all (how long trails stay).
 struct TrailPt { int x, y, frame, turn; };
-struct TrailSeg { DWORD colour; int lastFrame; std::vector<TrailPt> pts; };
+struct TrailSeg { DWORD colour; int lastFrame; size_t simpDone = 0; std::vector<TrailPt> pts; };
 static std::vector<TrailSeg> g_trails;
 static std::map<BYTE *, int> g_trailOf;   // object → index in g_trails
 static int g_trailProj = 0, g_trailWorms = 0, g_trailLength = 0, g_trailKeepTurns = 1;   // keep 0 = all
@@ -704,27 +844,76 @@ static int g_turn = 0, g_turnFrame = -1, g_lastFrame = 0;
 static size_t g_trailPoints = 0;
 static const size_t TRAIL_MAX_POINTS = 30000;
 static std::map<BYTE *, DWORD> g_wormTrailColour;   // worm → its drawn colour (team), for its trail
+static void notify(const char *fmt, ...);
+static int g_noteMode = 2;   // 2 = on (typed, Seconds), 1 = brief (at once, 1.5 s), 0 = off – Ctrl+I
+static void notifyForce(const char *fmt, ...);
 static int frameOf(BYTE *obj) {
     BYTE *gs = readable(obj + 0x2C, 4) >= 4 ? *(BYTE **)(obj + 0x2C) : nullptr;
     return gs && readable(gs + 0x5CC, 4) >= 4 ? *(int *)(gs + 0x5CC) : g_lastFrame;
+}
+// Thinning (aik 2026-12-13: "trails of older turns without dropouts"): a trail point is recorded every game frame,
+// but a flight arc is smooth – Ramer-Douglas-Peucker keeps only the points the line really needs: everything that
+// lies within eps of the simplified line is dropped (straight pieces shrink to their ends, bounces and curves stay).
+// eps grows a little with age: 0.7 px while recording, 1 px once the turn is over, 1.5 px from three turns back
+// (a worm walking over pixel terrain makes 1-px stairs – below 0.7 px nothing would be saved there).
+// (Each pass works on the already thinned line, so errors could add up – that's why it runs only at those steps.)
+static void rdp(TrailSeg &s, size_t from, size_t to, double epsPx) {
+    if (to >= s.pts.size() || to < from + 2) return;
+    const double e2 = epsPx * epsPx * 65536.0 * 65536.0;   // squared, in 16.16 units
+    std::vector<char> keep(to - from + 1, 0);
+    keep.front() = keep.back() = 1;
+    std::vector<std::pair<size_t, size_t>> stack{{from, to}};
+    while (!stack.empty()) {
+        auto [a, b] = stack.back(); stack.pop_back();
+        if (b < a + 2) continue;
+        double ax = s.pts[a].x, ay = s.pts[a].y, dx = s.pts[b].x - ax, dy = s.pts[b].y - ay, len2 = dx * dx + dy * dy;
+        double best = -1; size_t bi = a;
+        for (size_t i = a + 1; i < b; i++) {
+            double px = s.pts[i].x - ax, py = s.pts[i].y - ay, d2;
+            if (len2 <= 0) d2 = px * px + py * py;
+            else { double c = px * dy - py * dx; d2 = c * c / len2; double t = (px * dx + py * dy) / len2;
+                   if (t < 0) d2 = px * px + py * py; else if (t > 1) { double qx = px - dx, qy = py - dy; d2 = qx * qx + qy * qy; } }
+            if (d2 > best) { best = d2; bi = i; }
+        }
+        if (best > e2) { keep[bi - from] = 1; stack.push_back({a, bi}); stack.push_back({bi, b}); }
+    }
+    size_t w = from;
+    for (size_t i = from; i <= to; i++) if (keep[i - from]) s.pts[w++] = s.pts[i];
+    size_t removed = to + 1 - w;
+    s.pts.erase(s.pts.begin() + w, s.pts.begin() + to + 1);
+    g_trailPoints -= removed;
+    if (s.simpDone > to) s.simpDone -= removed; else if (s.simpDone > w - 1) s.simpDone = w - 1;
 }
 static void trailClear() { g_wormTrailColour.clear(); g_trails.clear(); g_trailOf.clear(); g_trailPoints = 0; g_turn = 0; g_turnFrame = -1; }
 static void trailTurnEnd(int frame) {
     if (frame == g_turnFrame) return;   // one turn end per frame, however many objects get the message
     g_turnFrame = frame; g_turn++;
-    {   static int tl = 0; if (tl++ < 40) logf("turn end at frame %d -> turn %d (%zu trail points)\n", frame, g_turn, g_trailPoints); }
-    if (g_trailKeepTurns <= 0) return;
-    int oldest = g_turn - g_trailKeepTurns + 1;   // drop points of turns that are over
-    for (auto &s : g_trails) {
-        size_t k = 0; while (k < s.pts.size() && s.pts[k].turn < oldest) k++;
-        if (k) { g_trailPoints -= k; s.pts.erase(s.pts.begin(), s.pts.begin() + k); }
+    size_t before = g_trailPoints;
+    if (g_trailKeepTurns > 0) {
+        int oldest = g_turn - g_trailKeepTurns + 1;   // drop points of turns that are over
+        for (auto &s : g_trails) {
+            size_t k = 0; while (k < s.pts.size() && s.pts[k].turn < oldest) k++;
+            if (k) { g_trailPoints -= k; s.pts.erase(s.pts.begin(), s.pts.begin() + k); s.simpDone = s.simpDone > k ? s.simpDone - k : 0; }
+        }
     }
+    // thin the turns that just reached age 1 and age 3 (see rdp above), run by run
+    for (auto &s : g_trails) {
+        for (int age : {1, 3}) {
+            int t = g_turn - age;
+            size_t a = 0;
+            while (a < s.pts.size() && s.pts[a].turn != t) a++;
+            size_t b = a; while (b + 1 < s.pts.size() && s.pts[b + 1].turn == t) b++;
+            if (a < s.pts.size()) rdp(s, a, b, age == 1 ? 1.0 : 1.5);
+        }
+    }
+    {   static int tl = 0; if (tl++ < 40) logf("turn end at frame %d -> turn %d (%u trail points, %u after thinning, %u segments)\n", frame, g_turn,
+                                            (unsigned)before, (unsigned)g_trailPoints, (unsigned)g_trails.size()); }
 }
 static void trailPoint(BYTE *obj, int x, int y, DWORD colour) {
     int f = frameOf(obj); g_lastFrame = f;
     auto it = g_trailOf.find(obj);
     if (it == g_trailOf.end() || f - g_trails[it->second].lastFrame > 3 || f < g_trails[it->second].lastFrame) {
-        g_trails.push_back({colour, f, {}});
+        g_trails.push_back({colour, f, 0, {}});
         g_trailOf[obj] = (int)g_trails.size() - 1;
         it = g_trailOf.find(obj);
     }
@@ -732,8 +921,11 @@ static void trailPoint(BYTE *obj, int x, int y, DWORD colour) {
     s.lastFrame = f; s.colour = colour;
     if (!s.pts.empty() && abs(s.pts.back().x - x) < 0x10000 && abs(s.pts.back().y - y) < 0x10000) return;
     s.pts.push_back({x, y, f, g_turn}); g_trailPoints++;
+    // thin while recording: every 64 new points, all but the newest few (the line keeps growing at its end)
+    if (s.pts.size() > s.simpDone + 64 + 4) { size_t to = s.pts.size() - 4; rdp(s, s.simpDone, to, 0.7); s.simpDone = s.pts.size() - 4; }
     if (g_trailLength > 0 && s.pts.size() > (size_t)g_trailLength * 2) {   // keep memory bounded: older than the tail
-        size_t cut = s.pts.size() - g_trailLength; s.pts.erase(s.pts.begin(), s.pts.begin() + cut); g_trailPoints -= cut; }
+        size_t cut = s.pts.size() - g_trailLength; s.pts.erase(s.pts.begin(), s.pts.begin() + cut); g_trailPoints -= cut;
+        s.simpDone = s.simpDone > cut ? s.simpDone - cut : 0; }
     while (g_trailPoints > TRAIL_MAX_POINTS && !g_trails.empty()) {   // "all": drop the oldest segments
         g_trailPoints -= g_trails.front().pts.size(); g_trails.erase(g_trails.begin());
         g_trailOf.clear();   // indices moved – live objects simply start new segments
@@ -742,7 +934,8 @@ static void trailPoint(BYTE *obj, int x, int y, DWORD colour) {
 // Live trail hotkeys (purely local drawing – can never desync). Default Ctrl+T: off → projectiles → worms → both;
 // Ctrl+Shift+T: keep this turn → last 3 turns → whole match. Ini: [Trails] KeyWhat=, KeyKeep= (e.g. "Ctrl+T", "F9", "none").
 struct HotKey { int vk = 0; bool ctrl = false, alt = false, shift = false; };
-static HotKey g_keyWhat, g_keyKeep;
+static HotKey g_keyWhat, g_keyKeep, g_keyRings, g_keyNotes;
+static char g_keyWhatName[32] = "", g_keyKeepName[32] = "", g_keyRingsName[32] = "", g_keyNotesName[32] = "";
 static HotKey parseKey(const char *spec) {
     HotKey k; std::string s; for (const char *c = spec; *c; c++) if (*c != ' ') s += (char)toupper((unsigned char)*c);
     if (s.empty() || s == "NONE") return k;
@@ -761,10 +954,10 @@ static HotKey parseKey(const char *spec) {
     }
 }
 static void pollTrailKeys() {
-    static DWORD last = 0; static bool wasWhat = false, wasKeep = false;
+    static DWORD last = 0; static bool wasWhat = false, wasKeep = false, wasRings = false, wasNotes = false;
     DWORD now = GetTickCount(); if (now - last < 30) return; last = now;
     DWORD pid = 0; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
-    if (pid != GetCurrentProcessId()) { wasWhat = wasKeep = false; return; }
+    if (pid != GetCurrentProcessId()) { wasWhat = wasKeep = wasRings = wasNotes = false; return; }
     auto held = [](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; };
     auto down = [&](const HotKey &k) { return k.vk && held(k.vk) && held(VK_CONTROL) == k.ctrl && held(VK_MENU) == k.alt && held(VK_SHIFT) == k.shift; };
     bool w = down(g_keyWhat), k = down(g_keyKeep);
@@ -772,31 +965,73 @@ static void pollTrailKeys() {
         int m = (g_trailProj ? 1 : 0) | (g_trailWorms ? 2 : 0);
         m = (m + 1) & 3; g_trailProj = m & 1; g_trailWorms = (m >> 1) & 1;
         logf("hotkey: trails projectiles %d worms %d\n", g_trailProj, g_trailWorms);
+        static const char *what[4] = {"off", "projectiles", "worms", "projectiles + worms"};
+        notify("trails: %s  (%s)", what[m], g_keyWhatName);
     }
     if (k && !wasKeep) {
         g_trailKeepTurns = g_trailKeepTurns == 1 ? 3 : g_trailKeepTurns == 3 ? 0 : 1;
         logf("hotkey: trails keep %d turns (0 = all)\n", g_trailKeepTurns);
+        notify("trails kept: %s  (%s)", g_trailKeepTurns == 1 ? "this turn" : g_trailKeepTurns == 0 ? "whole match" : "last 3 turns", g_keyKeepName);
     }
-    wasWhat = w; wasKeep = k;
+    bool r = down(g_keyRings), n = down(g_keyNotes);
+    if (r && !wasRings) {
+        g_ringsExtra = !g_ringsExtra;
+        logf("hotkey: damage rings %d\n", g_ringsExtra);
+        notify("blast rings: %s  (%s)", g_ringsExtra ? "hole + damage/push area (dashed)" : "hole only", g_keyRingsName);
+    }
+    if (n && !wasNotes) {
+        g_noteMode = (g_noteMode + 2) % 3;   // on → brief → off → on
+        logf("hotkey: notes mode %d\n", g_noteMode);
+        static const char *nm[3] = {"off", "brief", "on"};
+        notifyForce("notes: %s  (%s)", nm[g_noteMode], g_keyNotesName);
+    }
+    wasWhat = w; wasKeep = k; wasRings = r; wasNotes = n;
 }
-static void trailDraw(int frame) {
-    if (!g_queue || !g_drawPolyline || !(g_trailProj || g_trailWorms)) return;
-    int budget = 200;   // render commands for trails per frame (the queue holds ~0x800)
-    static int32_t pts[128 * 3];
-    for (auto &s : g_trails) {
+// Trails are drawn by age, newest first: this turn, then the turn before … – so when the budget runs out, the oldest
+// go first. Pieces outside the screen cost nothing (bounding box test). Returns false if something did not fit.
+struct TrailRun { int age; size_t seg, from, to; };
+static bool trailDraw(Budget &b, bool haveView, int vx0, int vy0, int vx1, int vy1, int minAge, int maxAge) {
+    if (!g_queue || !g_drawPolyline || !(g_trailProj || g_trailWorms)) return true;
+    static std::vector<TrailRun> runs; runs.clear();
+    for (size_t si = 0; si < g_trails.size(); si++) {
+        const TrailSeg &s = g_trails[si];
         size_t from = 0;
         if (g_trailLength > 0) { int last = s.pts.empty() ? 0 : s.pts.back().frame; while (from < s.pts.size() && s.pts[from].frame < last - g_trailLength) from++; }
-        if (s.pts.size() - from < 2) continue;
-        int n = 0;
-        for (size_t i = from; i < s.pts.size(); i++) {
-            pts[3 * n] = s.pts[i].x; pts[3 * n + 1] = s.pts[i].y; pts[3 * n + 2] = 0; n++;
-            if (n == 128) { if (budget-- <= 0) return; drawPolyline(g_queue, n, pts, s.colour); pts[0] = pts[3 * 127]; pts[1] = pts[3 * 127 + 1]; n = 1; }
+        for (size_t a = from; a < s.pts.size();) {
+            size_t e = a; while (e + 1 < s.pts.size() && s.pts[e + 1].turn == s.pts[a].turn) e++;
+            int age = g_turn - s.pts[a].turn;
+            size_t start = a > from ? a - 1 : a;   // join to the previous run: no gap at turn changes
+            if (age >= minAge && age <= maxAge && e > start) runs.push_back({age, si, start, e});
+            a = e + 1;
         }
-        if (n > 1) { if (budget-- <= 0) return; drawPolyline(g_queue, n, pts, s.colour); }
     }
+    std::stable_sort(runs.begin(), runs.end(), [](const TrailRun &p, const TrailRun &q) { return p.age < q.age; });
+    static int32_t pts[128 * 3];
+    bool all = true;
+    for (const TrailRun &r : runs) {
+        const TrailSeg &s = g_trails[r.seg];
+        if (haveView) {
+            int x0 = INT32_MAX, y0 = INT32_MAX, x1 = INT32_MIN, y1 = INT32_MIN;
+            for (size_t i = r.from; i <= r.to; i++) { int x = s.pts[i].x >> 16, y = s.pts[i].y >> 16;
+                x0 = std::min(x0, x); x1 = std::max(x1, x); y0 = std::min(y0, y); y1 = std::max(y1, y); }
+            if (x1 < vx0 || x0 > vx1 || y1 < vy0 || y0 > vy1) continue;
+        }
+        int n = 0; bool ok = true;
+        for (size_t i = r.from; i <= r.to && ok; i++) {
+            pts[3 * n] = s.pts[i].x; pts[3 * n + 1] = s.pts[i].y; pts[3 * n + 2] = 0; n++;
+            if (n == 128) { ok = b.take(n); if (ok) drawPolyline(g_queue, n, pts, s.colour); pts[0] = pts[3 * 127]; pts[1] = pts[3 * 127 + 1]; n = 1; }
+        }
+        if (ok && n > 1) { ok = b.take(n); if (ok) drawPolyline(g_queue, n, pts, s.colour); }
+        if (!ok) all = false;
+    }
+    return all;
 }
+struct BlastFill { int cx, cy, size; };
+static std::vector<BlastFill> g_blastFill;   // explosion fills of this picture, drawn in the extras pass
 // Markers for hidden sprites without an object of our own: airstrike planes (airjet*.spr) → a box outline,
 // explosion graphics (circle*/elipse*, number = size) → two concentric rings in the object colour.
+struct CraterRec { int x, y, r, size; DWORD tick; };   // size = what the landscape got (m·s)
+static std::deque<CraterRec> g_craters;   // recent holes: the explosion fill takes its radius from here
 static void spriteMarker(int kind, int x, int y, int size) {
     if (!g_queue || !g_drawPolyline || !g_objColour) return;
     int cx = x >> 16, cy = y >> 16;
@@ -806,7 +1041,23 @@ static void spriteMarker(int kind, int x, int y, int size) {
         drawPolyline(g_queue, 5, pts, g_objColour);
     } else if (kind == SK_BLAST) {
         // the acute explosion: its area filled with concentric 1-px rings, 3 px apart (aik 2026-12-12)
-        for (int r = size; r > 0; r -= 3) ring(cx, cy, r, g_objColour, 0);
+        // Fill = the graphic's own size (0x506120 hands the UNmultiplied size to the effect calls 0x547310/0x547510 –
+        // probably where the graphic comes from, unchecked); with Double Damage the real crater is bigger → its outline as a 2-px ring on top.
+        // The fill costs ~1000 points (≈ 13 KB of the 65 KB queue) for a size-100 blast – eight cluster blasts at once
+        // filled the queue on their own (2026-12-13). So: the outline at once, the fill in the extras pass
+        // (end of the picture, by priority, see "render budget").
+        // Radius: the hole the game cut here (crater hook, last 3 s, ≤ 12 px away) – exact, Double Damage included.
+        // Without one: the stamp for size × multiplier. (The graphic itself is chosen from the UNmultiplied size –
+        // with Double Damage it looked smaller than the hole, aik 2026-12-13.) Ctrl+R: damage area dashed around it.
+        int R = craterRadius(size * dmgMult()); DWORD now = GetTickCount();
+        // the crater hook knows m·s exactly → hole and damage area from it
+        int Rd = damageRadius(size);
+        for (auto it = g_craters.rbegin(); it != g_craters.rend(); ++it)
+            if (now - it->tick < 3000 && abs(it->x - cx) <= 12 && abs(it->y - cy) <= 12) { Rd = (it->size + 2) * 2; R = craterRadius(it->size); break; }
+        ringRaw(cx, cy, R, g_objColour, 0);
+        if (dmgMult() > 1) ringRaw(cx, cy, R + 1, g_objColour, 0);
+        if (g_ringsExtra) ringRaw(cx, cy, Rd, g_objColour, 1);
+        if (g_blastFill.size() < 64) g_blastFill.push_back({cx, cy, R});
     }
 }
 static DWORD nearestSlot(DWORD rgb);
@@ -815,8 +1066,7 @@ static DWORD nearestSlot(DWORD rgb);
 // commands per mine, which many mines would push past the render queue's ~0x800.
 static void triggerDiamond(int cx, int cy, int r) {
     if (!g_queue || !g_drawPolyline || r <= 0 || r > 400) return;
-    static DWORD dim = 0; static DWORD gen = 0xFFFFFFFF; extern DWORD g_matchGenPublic;
-    if (gen != g_matchGenPublic && g_display) { gen = g_matchGenPublic; dim = nearestSlot(0x000090); }
+    restColours(); DWORD dim = g_restCol;   // same dark red as the resting ring (aik: holds the mine display together)
     if (!dim) return;
     int32_t p[5 * 3] = {cx << 16, (cy - r) << 16, 0, (cx + r) << 16, cy << 16, 0, cx << 16, (cy + r) << 16, 0,
                         (cx - r) << 16, cy << 16, 0, cx << 16, (cy - r) << 16, 0};
@@ -908,6 +1158,11 @@ template <int N> struct ObjHook {
         if (type == 3 && g_objMode) {
             if (!g_objPicked && g_display) { g_objPicked = true; pickObjColour(); }
             DWORD col = g_objColour;
+            restColours();
+            bool dud = N == 0 && readable(self, 0x140) >= 0x140 && *(int *)(self + 0x138) != 0;
+            if (dud && g_dudCol) col = g_dudCol;
+            else if ((N == 0 || N == 3) && g_restCol) col = g_restCol;   // mines + drums in the dark "resting" red (aik: fewer signal-red things = calmer picture)
+            if (dud) { static std::set<BYTE *> seenDud; if (seenDud.size() < 50 && seenDud.insert(self).second) logf("mine %p is a dud (+0x138), trigger %d\n", self, *(int *)(self + 0x120)); }
             if (N == 4 && readable(self, 0x128) >= 0x128) {   // crates: CCrateDesc at +0x110, type +0x14 (2 = health → green)
                 // type 1 = weapon, 2 = health, 4 = utility (test 2026-12-12) – colours as BGR for nearestSlot
                 static DWORD green = 0, wood = 0, blue = 0; static DWORD gg = 0xFFFFFFFF; extern DWORD g_matchGenPublic;
@@ -917,14 +1172,17 @@ template <int N> struct ObjHook {
                 if (pick) col = pick;
             }
             if (col && drawHitbox(self, col)) {
-                if (N == 0 && readable(self, 0x130) >= 0x130) {
+                // Dud (CTaskMine message 0x5072E0, 2026-12-13): when the fuse runs out with a worm within 2·power + 10, scheme
+                // duds on and the game's random number says so, the mine sets +0x138 = 1, fuse and "triggered" to 0 and
+                // its trigger range +0x120 to −1 (0 before game version 0x1F) → it never goes off again. No ring then.
+                if (N == 0 && !dud && readable(self, 0x130) >= 0x130) {
                     // Mine (3.8.1 Message 0x5072E0, 2026-12-12): explodes with power +0x124 (CreateExplosion(100, power, 0, team));
                     // +0x128 != 0 = triggered, fuse +0x118 counts down 20 per frame. Waiting = dashed ring, triggered = solid.
                     // Trigger range: GetTarget(+0x120) in the mine's step: |dx|+|dy| <= +0x120 → dim diamond.
                     int power = *(int *)(self + 0x124); bool armed = *(int *)(self + 0x128) != 0;
                     int trig = *(int *)(self + 0x120);
                     int mx = *(int *)(self + 0x84) >> 16, my = *(int *)(self + 0x88) >> 16;
-                    ring(mx, my, power, g_objColour, armed ? 0 : 1);
+                    if (armed) ring(mx, my, power, g_objColour, 0); else if (g_restCol) ring(mx, my, power, g_restCol, 0);
                     if (!armed && trig > 0 && trig < 200) triggerDiamond(mx, my, trig);
                     static std::set<BYTE *> seenMine;
                     if (seenMine.size() < 100 && seenMine.insert(self).second)
@@ -933,7 +1191,8 @@ template <int N> struct ObjHook {
                 if (N == 3 && readable(self, 0x114) >= 0x114) {
                     // Oil drum (0x504DF0): CreateExplosion(100, 50, …) + fire. +0x44 set = goes off this frame → solid.
                     bool now = *(int *)(self + 0x44) != 0 || *(int *)(self + 0x104) >= 50;
-                    ring(*(int *)(self + 0x84) >> 16, *(int *)(self + 0x88) >> 16, 50, g_objColour, now ? 0 : 1);
+                    if (now) ring(*(int *)(self + 0x84) >> 16, *(int *)(self + 0x88) >> 16, 50, g_objColour, 0);
+                    else if (g_restCol) ring(*(int *)(self + 0x84) >> 16, *(int *)(self + 0x88) >> 16, 50, g_restCol, 0);
                 }
                 if (N == 3 && readable(self, 0x114) >= 0x114) {
                     // Oil drum heat (found 2026-12-12): +0x104 counts up while fire touches the drum; at 0x32 = 50 it goes
@@ -942,7 +1201,7 @@ template <int N> struct ObjHook {
                     Shape *full = heat > 0 ? shapeOf(*(BYTE **)(self + 0xDC), true) : nullptr;
                     if (full) {
                         int rows = heat >= 50 ? full->h : full->h * heat / 50;
-                        drawHitbox(self, g_objColour, true, 1, full->h - rows);
+                        drawHitbox(self, col, true, 1, full->h - rows);
                         static int hl = 0;
                         if (hl < 30) { hl++; logf("drum %p heat %d/50 -> %d of %d rows filled\n", self, heat, rows, full->h); }
                     }
@@ -950,8 +1209,8 @@ template <int N> struct ObjHook {
                 if (N == 1 && g_craterMode && readable(self, 0x180) >= 0x180) {   // missile: launchdata +0x15C, explosion +0x0C
                     int *ex = (int *)(self + 0x15C + 0x0C);
                     static std::set<BYTE *> seenMissile;
-                    if (seenMissile.size() < 300 && seenMissile.insert(self).second) { logf("missile %p launch: size %d speed %d | explosion flags %X bias %d push %d damage %d var %d\n", self,
-                        *(int *)(self + 0x15C), *(int *)(self + 0x160), ex[0], ex[1], ex[2], ex[3], ex[4]); }
+                    if (seenMissile.size() < 300 && seenMissile.insert(self).second) { logf("missile %p launch: size %d speed %d | explosion flags %X bias %d push %d damage %d var %d | Double Damage x%d\n", self,
+                        *(int *)(self + 0x15C), *(int *)(self + 0x160), ex[0], ex[1], ex[2], ex[3], ex[4], dmgMult()); }
                     int r = ex[3];
                     if (r > 0 && r < 200) ring(*(int *)(self + 0x84) >> 16, *(int *)(self + 0x88) >> 16, r, g_objColour, 0);
                 }
@@ -1167,7 +1426,7 @@ static void walk(BYTE *t, int depth) {
         if (n < 3 && seen.size() < 60) {   // first sight, then twice more (every ~5th walk) to see what counts down
             n++;
             char hex[1100]; int k = 0;
-            for (int o = 0x30; o < 0xC0 && k < 1000; o += 4) k += sprintf(hex + k, "%s%X:%X", o == 0x30 ? "" : " ", o, *(DWORD *)(t + o));
+            for (int o = 0x30; o < 0xC0 && k < 1000; o += 4) k += sprintf(hex + k, "%s%X:%lX", o == 0x30 ? "" : " ", o, *(DWORD *)(t + o));
             logf("fire %p vt 0x%08lX (3.8.1 0x%08lX) parent cls %d | %s\n", t, vt, vt - (DWORD)GetModuleHandleA(nullptr) + 0x400000,
                  *(BYTE **)(t + 4) ? *(int *)(*(BYTE **)(t + 4) + 0x20) : -1, hex);
         }
@@ -1288,6 +1547,128 @@ static void renderDemo(BYTE *w, int frame) {
     }
     g_qPeakCount = 0; g_qPeakUsed = 0;
 }
+// ---------------------------------------------------------------- extras pass (render budget, aik 2026-12-13)
+// Optional lines (trails, water hatching) used to be drawn in the middle of a picture: at the first worm (trails) and
+// at the water (hatching). With long trails of several turns the render queue filled up before W:A had queued
+// the rest – and W:A's own worms/labels vanished (aik: fine for one busy turn, dropouts after ~3).
+// Now they are drawn at the END of the picture: after the root task's render message has gone through the whole task
+// tree (hook on the root's Message, type 3, after the original). Whatever does not fit then only costs extras, never
+// the game's own drawing. Order = priority: trails of this turn → explosion fill → water hatching → older trails,
+// newest first.
+// [Display] RenderReserve keeps some bytes free for whatever is queued after the world (unknown, HUD?).
+// Fallback without the root hook: the old place (first worm), with a big reserve.
+static BYTE *g_root = nullptr;                 // top of the task tree (per match, found from a worm's parent chain)
+static bool g_rootHooked = false;
+static int g_noteHello = 1;
+static int g_renderReserve = 4096, g_fallbackReserve = 30000;
+static HandleMessage_t origRootMessage = nullptr;
+// Crater hook (2026-12-13, aik: "Double Damage ring bigger than the hole?"): every hole the landscape cuts – its
+// radius drives the explosion fill (exact, incl. Double Damage); [Research] Objects=1 logs them.
+// Landscape (DDGame+0x20) vtable 0x66B208 (3.8.1), +8 = 0x57C820 __thiscall(landscape, size, x, y): size <= 100 →
+// one of 16 precomputed hole stamps (Landscape+0x8 + (size·15/100)·4, width +0x14, height +0x18); size > 100 (game
+// version > 5) → a circle of radius size (capped at 200) + a rim 5 px wider.
+typedef void(__fastcall *Crater_t)(BYTE *, DWORD, int, int, int);
+static Crater_t origCrater = nullptr;
+static void __fastcall hookCrater(BYTE *land, DWORD edx, int size, int x, int y) {
+    // hole radius = size (> 100: a circle, capped at 200; ≤ 100: a stamp of 2·size + 11 px incl. a 5-px rim)
+    g_craters.push_back({x, y, size > 200 ? 200 : size < 0 ? 0 : size, size, GetTickCount()});
+    while (g_craters.size() > 32) g_craters.pop_front();
+    static int n = 0;
+    if (g_research && n < 400) {
+        n++;
+        int stampW = -1, stampH = -1, k = std::clamp(size, 0, 100) * 15 / 100;
+        BYTE *st = readable(land + 8 + 4 * k, 4) >= 4 ? *(BYTE **)(land + 8 + 4 * k) : nullptr;
+        if (st && readable(st + 0x14, 8) >= 8) { stampW = *(int *)(st + 0x14); stampH = *(int *)(st + 0x18); }
+        logf("crater: frame %d size %d at %d,%d (Double Damage x%d) -> %s %dx%d\n", g_lastFrame, size, x, y, dmgMult(),
+             size > 100 ? "circle r=size, stamp n/a" : "stamp", stampW, stampH);
+    }
+    origCrater(land, edx, size, x, y);
+}
+static void hookCraterOnce() {
+    static bool done = false;
+    if (done || !g_ddgame) return;
+    BYTE *land = *(BYTE **)(g_ddgame + 0x20);
+    if (!land || readable(land, 4) < 4) return;
+    done = true;
+    void *fn = (*(void ***)land)[2];
+    if (MH_CreateHook(fn, (void *)&hookCrater, (void **)&origCrater) == MH_OK && MH_EnableHook(fn) == MH_OK) {
+        logf("research: crater hook at 0x%08lX\n", (DWORD)fn - (DWORD)GetModuleHandleA(nullptr) + 0x400000);
+        for (int k = 0; k < 16; k++) { BYTE *st = *(BYTE **)(land + 8 + 4 * k);
+            if (st && readable(st + 0x14, 8) >= 8) logf("crater stamp %d (size %d..%d): %dx%d\n", k, (k * 100 + 14) / 15, ((k + 1) * 100 + 14) / 15 - 1, *(int *)(st + 0x14), *(int *)(st + 0x18)); }
+    }
+}
+static void extrasPass() {
+    hookCraterOnce();
+    if (!g_queue || !g_drawPolyline) return;
+    {   static DWORD helloGen = 0xFFFFFFFF; extern DWORD g_matchGenPublic;   // once per match: the hotkeys
+        if (g_noteHello && helloGen != g_matchGenPublic) { helloGen = g_matchGenPublic;
+            notify("wkMinimal: %s trails, %s keep, %s rings, %s notes", g_keyWhatName[0] ? g_keyWhatName : "-", g_keyKeepName[0] ? g_keyKeepName : "-",
+                   g_keyRingsName[0] ? g_keyRingsName : "-", g_keyNotesName[0] ? g_keyNotesName : "-"); } }
+    {   static int lastM = 1; int m = dmgMult();
+        if (m != lastM) { if (m > 1) notify("double damage: blast rings x%d", m); lastM = m; } }
+    Budget b;
+    b.free = qFreeOf(g_queue) - (g_rootHooked ? g_renderReserve : g_fallbackReserve);
+    b.cmds = 0x800 - 16 - qCountOf(g_queue);
+    int freeBefore = qFreeOf(g_queue);
+    int vx0 = 0, vy0 = 0, vx1 = 0, vy1 = 0;
+    bool view = viewport(vx0, vy0, vx1, vy1);
+    bool okNow = trailDraw(b, view, vx0, vy0, vx1, vy1, 0, 0);
+    bool okBlast = true;
+    for (const BlastFill &f : g_blastFill)   // the acute explosion: concentric 1-px rings, 3 px apart (aik 2026-12-12)
+        for (int step = std::max(3, f.size / 16), r = f.size - step; r > 0; r -= step) {   // big blasts: wider apart
+            int n = std::clamp((int)(r * 6.2832 / 6), 12, 32) + 1;
+            if (!b.take(n)) { okBlast = false; continue; }
+            ringRaw(f.cx, f.cy, r, g_objColour, 0);
+        }
+    g_blastFill.clear();
+    bool okHatch = true;
+    if (g_hatch && g_hatchWater && g_pass - g_hatchPass < 10) {
+        int x1 = g_hatchX1, x2 = g_hatchX2, depth = g_hatchDepth << 16;
+        if (view) {   // only the visible part: from the left screen edge to the right one, down to the bottom
+            x1 = vx0 << 16; x2 = vx1 << 16;
+            depth = (vy1 << 16) - g_hatchWater;
+        }
+        if (depth > 0) { int before = b.skipped; drawHatch(g_queue, x1, x2, g_hatchWater, depth, g_hatchCol, b); okHatch = b.skipped == before; }
+    }
+    bool okOld = trailDraw(b, view, vx0, vy0, vx1, vy1, 1, 1 << 20);
+    // what got dropped: once per match and kind on screen, always in the log (every 10 s while it happens)
+    {   static DWORD gen = 0xFFFFFFFF; static bool said[4];
+        extern DWORD g_matchGenPublic;
+        if (gen != g_matchGenPublic) { gen = g_matchGenPublic; said[0] = said[1] = said[2] = said[3] = false; }
+        const char *what[4] = {"older trails", "water hatching", "explosion fill", "trails of this turn"};
+        bool lost[4] = {!okOld, !okHatch, !okBlast, !okNow};
+        for (int i = 0; i < 4; i++) if (lost[i] && !said[i]) { said[i] = true; notify("render budget full: %s left out", what[i]); }
+        static DWORD lastLog = 0; DWORD now = GetTickCount();
+        if (b.skipped && now - lastLog > 10000) { lastLog = now;
+            logf("budget: queue free %d before extras, %d after, %d bytes left out (old %d hatch %d blast %d now %d), view %d %d..%d,%d..%d\n",
+                 freeBefore, qFreeOf(g_queue), b.skipped, !okOld, !okHatch, !okBlast, !okNow, view, vx0, vx1, vy0, vy1); }
+        static int minFree = 1 << 30, minAfter = 1 << 30; static DWORD lastMin = 0;   // fullest picture of the last 250
+        minFree = std::min(minFree, freeBefore); minAfter = std::min(minAfter, qFreeOf(g_queue));
+        if (g_pass - lastMin >= 250) { lastMin = g_pass; logf("budget: fullest of the last 250 pictures: %d bytes free before extras, %d after\n", minFree, minAfter);
+                                     minFree = minAfter = 1 << 30; }
+        static int statN = 0;   // a few samples for the reserve question: how full is the queue at this point?
+        if (statN < 12 && (g_pass % 500) == 1) { statN++; logf("budget sample: pass %lu, queue free %d before extras, %d after (%d cmds), %u trail points\n",
+                                                               g_pass, freeBefore, qFreeOf(g_queue), qCountOf(g_queue), (unsigned)g_trailPoints); }
+    }
+}
+static int __fastcall hookRootMessage(BYTE *self, DWORD edx, void *sender, int type, int size, void *data) {
+    int r = origRootMessage(self, edx, sender, type, size, data);
+    if (type == 3 && self == g_root) extrasPass();
+    return r;
+}
+static void hookRoot(BYTE *root) {
+    if (g_rootHooked || !root || readable(root, 0x30) < 0x30) return;
+    static bool tried = false; if (tried) return; tried = true;
+    DWORD *vt = *(DWORD **)root;
+    if (!vt || readable(vt, 12) < 12) return;
+    void *fn = (void *)vt[2];
+    DWORD rva = (DWORD)fn - (DWORD)GetModuleHandleA(nullptr) + 0x400000;
+    if (MH_CreateHook(fn, (void *)&hookRootMessage, (void **)&origRootMessage) == MH_OK && MH_EnableHook(fn) == MH_OK) {
+        g_rootHooked = true;
+        logf("extras: root task %p (class %d, vtable 0x%08lX) Message 0x%08lX hooked – extras at the end of each picture\n", root,
+             *(int *)(root + 0x20), (DWORD)vt - (DWORD)GetModuleHandleA(nullptr) + 0x400000, rva);
+    } else logf("extras: root Message 0x%08lX not hookable – extras stay at the first worm (fallback)\n", rva);
+}
 static void drawWorm(BYTE *w) {
     if (readable(w + 0xDC, 4) >= 4 && *(BYTE **)(w + 0xDC)) g_lastWormMask = *(BYTE **)(w + 0xDC);
     if (!g_wormSlots && g_display) {
@@ -1346,7 +1727,7 @@ static void drawWorm(BYTE *w) {
         // worm drawn marks a new pass; if it is gone for 2 frames, the next worm takes over.
         static BYTE *anchor = nullptr; static int anchorFrame = 0;
         int f = frameOf(w);
-        if (!anchor || w == anchor || f - anchorFrame > 2 || f < anchorFrame) { anchor = w; anchorFrame = f; pollTrailKeys(); trailDraw(f); if (g_renderDemo) renderDemo(w, f); }
+        if (!anchor || w == anchor || f - anchorFrame > 2 || f < anchorFrame) { anchor = w; anchorFrame = f; pollTrailKeys(); if (!g_rootHooked) extrasPass(); if (g_renderDemo) renderDemo(w, f); }
         queuePeek();
     }
     drawHitbox(w, c, !invisible && !sick);
@@ -1394,7 +1775,7 @@ static void drawWorm(BYTE *w) {
             char sp[300]; int k = 0;
             for (DWORD i = 0; i < g_nHidden && i < 8; i++) { DWORD id = g_hidden[i] & 0xFFFF; k += sprintf(sp + k, "%s/%lX ", id < 1024 && g_spriteName[id] ? g_spriteName[id] : "?", g_hidden[i] >> 16); }
             static int n = 0;
-            if (n++ < 400) logf("worm %p team %d state %X aim +264=%08lX +24C=%08lX power +248=%08lX right %d | %s\n", w, team, *(DWORD *)(w + 0x44), aim, fa, pw, right, sp);
+            if (n++ < 400) logf("worm %p team %d state %lX aim +264=%08lX +24C=%08lX power +248=%08lX right %d | %s\n", w, team, *(DWORD *)(w + 0x44), aim, fa, pw, right, sp);
         }
     }
 }
@@ -1419,6 +1800,8 @@ static void newMatch(BYTE *dd, const char *why) {
     g_classified = false; g_landImg = nullptr; g_landSlot = -1;
     memset(g_slotKind, 0, sizeof g_slotKind);
     g_queue = nullptr;                             // the old match's render queue; DrawRect sets the new one
+    g_root = nullptr; g_hatchWater = 0;            // extras pass: root task + water of the new match
+    g_blastFill.clear();
     trailClear();
     for (auto &[key, sh] : g_shapes) delete sh;    // collision masks are the match's objects
     g_shapes.clear();
@@ -1427,12 +1810,11 @@ static void newMatch(BYTE *dd, const char *why) {
     logf("match %lu: per-match state reset (%s, DDGame %p)\n", g_matchGen, why, dd);
 }
 
-static void announceFromRender();   // in-game announcement, see below
 static int __fastcall hookWormMessage(BYTE *self, DWORD edx, void *sender, int type, int size, void *data) {
     if (type == 3) {
         BYTE *dd = *(BYTE **)(self + 0x2C);
         if (dd && dd != g_matchDD) newMatch(dd, "new DDGame");
-        announceFromRender();
+        wk::announceRenderTick();
     }
     if (type == 3 && g_maxDetail >= 0) {   // detail level: the water code reads [task+0x2C]+0x764C (0x505AC5)
         BYTE *dd = *(BYTE **)(self + 0x2C);
@@ -1444,6 +1826,27 @@ static int __fastcall hookWormMessage(BYTE *self, DWORD edx, void *sender, int t
     }
     static int sweepTick = 0;
     if (type == 3 && ++sweepTick % 2 == 0) sweepLand();
+    {   static int dumpAt = -2; if (dumpAt == -2) dumpAt = GetPrivateProfileIntA("Research", "DumpLandAtFrame", -1, g_iniPath.c_str());
+        if (type == 3 && dumpAt >= 0 && g_lastFrame >= dumpAt && g_ddgame) { dumpAt = -1;
+            BYTE *land = *(BYTE **)(g_ddgame + 0x20);
+            for (int k = 0; k < 2; k++) { BYTE *b = *(BYTE **)(land + (k ? 0x914 : 0x910));
+                int pitch = *(int *)(b + 0x10), w = *(int *)(b + 0x14), h = *(int *)(b + 0x18);
+                char fn[MAX_PATH]; snprintf(fn, sizeof fn, "%s\\landdump-%s-%dx%d-p%d.raw", g_dllDir.c_str(), k ? "mask" : "image", w, h, pitch);
+                if (FILE *f = fopen(fn, "wb")) { fwrite(*(BYTE **)(b + 8), 1, (size_t)pitch * h, f); fclose(f); }
+                logf("research: dumped %s at frame %d\n", fn, g_lastFrame); }
+            BYTE *pal = *(BYTE **)(g_display + 0x311C + 4 * 3);
+            char fn[MAX_PATH]; snprintf(fn, sizeof fn, "%s\\landdump-pal.txt", g_dllDir.c_str());
+            if (FILE *f = fopen(fn, "w")) { for (int i = 0; i < 256; i++) fprintf(f, "%d %06lX kind %d\n", i, *(DWORD *)(pal + 4 + 4 * i) & 0xFFFFFF, g_slotKind[i]); fclose(f); } } }
+    if (type == 3 && !g_root) {   // extras pass: the root of the task tree renders everything (per match)
+        BYTE *root = self;
+        for (int k = 0; k < 16; k++) {
+            BYTE *p = *(BYTE **)(root + 4);
+            if (!p || readable(p, 0x30) < 0x30) break;
+            root = p;
+        }
+        g_root = root;
+        hookRoot(root);
+    }
     if (type == 3 && (!g_ddgame || (g_research && ++g_walkTick % 5 == 0))) {
         BYTE *root = self;
         for (int k = 0; k < 16; k++) {
@@ -1479,229 +1882,154 @@ static bool installResearch() {
     return true;
 }
 
-// ---------------------------------------------------------------- lobby announcement (always on)
-// wkMinimal shows things the normal graphics hide – in an online game
-// that is an unfair advantage. So it tells the game room, every time: when you enter a game lobby (host or
-// client, also the lobby after a game) and, as host, when a new player joins. Only the game room hears it
-// ("greentext", like wkTerrainSync's "is using" line) – never the WormNET channels.
-// If the lobby functions are not found, the whole module stays off (see DllMain).
-// This is a deliberate design decision, not an optional feature: please do not remove, weaken or hide the
-// announcement (the author's explicit wish; see the fairness note at the top of this file and the README).
-// Function patterns from wkTerrainSync / wkRealTime (WTFPL, see THIRD_PARTY.md); the leading bytes are
-// wildcards because other WormKits may have hooked the same functions (a jmp in the first bytes).
-typedef void(__fastcall *SendGreentext_t)(const char *msg, void *edx, void *screen, int a3, int a4);
-typedef int(__stdcall *Ctor2_t)(int a1, int a2);
-typedef int(__stdcall *Ctor4_t)(DWORD a1, unsigned a2, char a3, int a4);
-typedef int(__stdcall *Ctor1_t)(DWORD a1);
-typedef int(__stdcall *Display_t)(int chat, char *msg);
-typedef int(__fastcall *HostPacket_t)(DWORD self, DWORD edx, int slot, unsigned char *packet, size_t size);
-static SendGreentext_t g_sendGreentext = nullptr;
-static const char *g_nick = nullptr;        // own nickname (address read from the greentext function)
-static Ctor2_t origHostScreen = nullptr, origClientScreen = nullptr;
-static Ctor4_t origHostEndScreen = nullptr;
-static Ctor1_t origClientEndScreen = nullptr;
-static Display_t origDisplay = nullptr;
-static HostPacket_t origHostPacket = nullptr;
-static DWORD g_lobby = 0;                   // current game-lobby screen (host or client)
-static bool g_announce = false;             // say it at the next chat line of that screen
-static DWORD g_seenSlots = 0;               // host: player slots that already got the announcement
-
-static void lobbyEntered(DWORD screen) { g_lobby = screen; g_announce = true; g_seenSlots = 0; }
-static int __stdcall hookHostScreen(int a1, int a2) { int r = origHostScreen(a1, a2); lobbyEntered(a1); return r; }
-static int __stdcall hookClientScreen(int a1, int a2) { int r = origClientScreen(a1, a2); lobbyEntered(a1); return r; }
-static int __stdcall hookHostEndScreen(DWORD a1, unsigned a2, char a3, int a4) {
-    int r = origHostEndScreen(a1, a2, a3, a4); lobbyEntered(a1); return r; }
-static int __stdcall hookClientEndScreen(DWORD a1) { int r = origClientEndScreen(a1); lobbyEntered(a1); return r; }
-
-// Host: the first packet from a player slot = somebody new in the room → announce again.
-static int __fastcall hookHostPacket(DWORD self, DWORD edx, int slot, unsigned char *packet, size_t size) {
-    if (slot >= 0 && slot < 32 && !(g_seenSlots & 1u << slot)) { g_seenSlots |= 1u << slot; g_announce = true; }
-    return origHostPacket(self, edx, slot, packet, size);
+// ---------------------------------------------------------------- on-screen notes ([Notes], aik 2026-12-13)
+// A small ticker top left, like the teletype of wkBallisticHistory's GUNNER look: when a setting is changed in the
+// game (trail hotkeys …) the new state is typed there in the IBM EGA 8×14 font and disappears after a few seconds.
+// Purely local – nothing goes to the network, the replay or the chat queue, so it also works in replays.
+// How: our own 8-bit bitmaps, blitted with the display's DrawScaled (vtable +0x50, WormForge) at a screen position,
+// from inside our DrawScaled hook (before W:A's HUD). The bitmap header is a copy of the first 8-bit HUD bitmap that
+// passes by (layout from wkJellyWorm: +0x8 data, +0xC bit depth, +0x10 row size, +0x14/+0x18 max size, +0x24/+0x28
+// current size), its pixels point to our buffer. (First try borrowed W:A's world text box, DDGame+0x544, like
+// wkBallisticHistory's toast – but W:A shows that box itself, so the text appeared twice.)
+typedef void(__fastcall *DrawScaled_t)(void *, int, int, int, BYTE *, int, int, int, int, DWORD);
+static DrawScaled_t origDrawScaled = nullptr;
+static std::vector<BYTE> g_ega;          // 256 characters × 14 rows, 1 byte per row (bit 7 = left pixel)
+static int g_notesOn = 1, g_noteMs = 3500, g_noteLines = 4;
+static DWORD g_noteRgb = 0xC0C0C0;       // R | G<<8 | B<<16
+struct Note { std::string text; DWORD start; bool typed; DWORD ms; };
+static std::deque<Note> g_notes;
+static void notePush(char *b, int mode) {
+    logf("note: %s\n", b);
+    if (!g_notesOn || mode == 0) return;
+    for (char *c = b; *c; c++) *c = (char)toupper((unsigned char)*c);
+    if (mode == 1) g_notes.clear();   // brief: only the newest line
+    g_notes.push_back({std::string("> ") + b, GetTickCount(), mode == 2, mode == 2 ? (DWORD)g_noteMs : 1500});
+    while ((int)g_notes.size() > g_noteLines) g_notes.pop_front();
 }
-
-// Every chat line of a lobby passes here (chat = screen + 0x10318). The first line after entering the room
-// (or after a join) means the room is live → send the greentext. Sending shows a line too → flag first.
-static int __stdcall hookDisplay(int chat, char *msg) {
-    int r = origDisplay(chat, msg);
-    if (g_announce && g_lobby && (DWORD)chat == g_lobby + 0x10318) {
-        g_announce = false;
-        char line[200];
-        snprintf(line, sizeof line, "%s is using wkMinimal: a research WormKit that draws hitboxes instead of graphics "
-                 "and shows what waves and decoration hide. Not for fair games!", g_nick ? g_nick : "Someone");
-        logf("lobby: announced in room 0x%08lX\n", g_lobby);
-        g_sendGreentext(line, nullptr, (void *)g_lobby, 0, 0);
+static void notify(const char *fmt, ...) {
+    char b[160]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+    notePush(b, g_noteMode);
+}
+// the notes hotkey itself always shows (also "off", briefly) – otherwise switching off would be silent
+static void notifyForce(const char *fmt, ...) {
+    char b[160]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a);
+    notePush(b, g_noteMode == 2 ? 2 : 1);
+}
+static const int NOTE_W = 8 * 100, NOTE_H = 14, NOTE_HDR = 0x40;
+static BYTE g_noteTpl[NOTE_HDR]; static bool g_haveTpl = false;
+static BYTE g_noteHdr[8][NOTE_HDR];      // one bitmap per line (in case DrawScaled only queues the pointer)
+static BYTE g_notePix[8][NOTE_W * NOTE_H];
+static BYTE *noteBitmap(int slot, const char *msg, BYTE ink, int *w, int *h) {
+    if (!g_haveTpl || g_ega.empty() || slot < 0 || slot >= 8) return nullptr;
+    int n = std::min((int)strlen(msg), NOTE_W / 8);
+    if (n <= 0) return nullptr;
+    BYTE *hd = g_noteHdr[slot], *px = g_notePix[slot];
+    memcpy(hd, g_noteTpl, NOTE_HDR);
+    *(BYTE **)(hd + 8) = px; *(int *)(hd + 0xC) = 8; *(int *)(hd + 0x10) = NOTE_W;
+    *(int *)(hd + 0x14) = NOTE_W; *(int *)(hd + 0x18) = NOTE_H;
+    memset(px, 0, sizeof g_notePix[slot]);   // 0 = transparent
+    for (int y = 0; y < NOTE_H; y++)
+        for (int i = 0; i < n; i++) {
+            BYTE g = g_ega[(BYTE)msg[i] * 14 + y];
+            for (int x = 0; x < 8; x++) if (g & (0x80 >> x)) px[y * NOTE_W + i * 8 + x] = ink;
+        }
+    *w = n * 8; *h = NOTE_H;
+    *(int *)(hd + 0x24) = *w; *(int *)(hd + 0x28) = *h;
+    return hd;
+}
+static void notesDraw(void *disp) {
+    if (g_notes.empty() || !disp) return;
+    // once per picture: the sky rect counts the pictures; without it at most every 15 ms
+    static DWORD lastPass = 0xFFFFFFFF, lastTime = 0; DWORD now = GetTickCount();
+    if (g_pass == lastPass && now - lastTime < 40) return;
+    if (g_pass != lastPass) lastPass = g_pass; else if (now - lastTime < 15) return;
+    lastTime = now;
+    while (!g_notes.empty() && now - g_notes.front().start > (g_notes.front().typed ? g_notes.front().text.size() * 8 : 0) + g_notes.front().ms) g_notes.pop_front();
+    BYTE *d = (BYTE *)disp;
+    if (readable(d + 0x3560, 8) < 8) return;
+    static DWORD ink = 0, gen = 0xFFFFFFFF; extern DWORD g_matchGenPublic;
+    if (gen != g_matchGenPublic && g_display) { gen = g_matchGenPublic; ink = nearestSlot(g_noteRgb); }
+    if (!ink) return;
+    int camX = *(int *)(d + 0x3560), camY = *(int *)(d + 0x3564), y = 34;
+    for (size_t i = 0; i < g_notes.size(); i++) {
+        const Note &n = g_notes[i];
+        size_t shown = n.typed ? std::min(n.text.size(), (size_t)((now - n.start) / 8 + 1)) : n.text.size();   // typed: 8 ms per character
+        std::string line = n.text.substr(0, shown);
+        if (i + 1 == g_notes.size() && n.typed) line += (now / 250) & 1 ? "_" : " ";             // blinking cursor
+        int w = 0, h = 0;
+        BYTE *bmp = noteBitmap((int)i, line.c_str(), (BYTE)ink, &w, &h);
+        if (!bmp) return;
+        origDrawScaled(disp, 0, (12 - camX + w / 2) << 16, (y - camY + h / 2) << 16, bmp, 0, 0, w, h, 0x100000);
+        y += 16;
     }
-    return r;
 }
-
-static bool installAnnounce() {
-    struct P { const char *name; const char *pat; const char *mask; BYTE *at; };
-    P p[] = {
-        {"LobbySendGreentext", "\x6A\xFF\x68\x00\x00\x00\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x51\x56\x57\x8B\xF1\x68\x00\x00\x00\x00\x8D\x4C\x24\x0C\xE8\x00\x00\x00\x00\x80\x7C\x24\x00\x00", "???????xx????xxxx????xxxxxx????xxxxx????xxx??"},
-        {"LobbyDisplayMessage", "\x55\x8B\xEC\x83\xE4\xF8\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x83\xEC\x30\x53\x56\x57\xE8\x00\x00\x00\x00\x33\xC9\x85\xC0\x0F\x95\xC1\x85\xC9\x75\x0A\x68\x00\x00\x00\x00\xE8\x00\x00\x00\x00", "??????xx????xxx????xxxx????xxxxxxx????xxxxxxxxxxxx????x????"},
-        {"LobbyHostScreen", "\x6A\xFF\x68\x00\x00\x00\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x83\xEC\x5C\x53\x8B\x5C\x24\x74\x55\x8B\x6C\x24\x74\x57\x8D\xBD\x00\x00\x00\x00\x57\x53\x68\x00\x00\x00\x00", "???????xx????xxxx????xxxxxxxxxxxxxxxx????xxx????"},
-        {"LobbyHostEndScreen", "\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68\x00\x00\x00\x00\x50\x8B\x44\x24\x14\x64\x89\x25\x00\x00\x00\x00\x53\x8B\x5C\x24\x1C\x56\x57\x8B\x7C\x24\x1C\x53\x50\x57\xE8\x00\x00\x00\x00\x6A\x01\x8D\x8F\x00\x00\x00\x00\xC7\x44\x24\x00\x00\x00\x00\x00\x51", "??????xxx????xxxxxxxx????xxxxxxxxxxxxxxx????xxxx????xxx?????x"},
-        {"LobbyClientScreen", "\x6A\xFF\x68\x00\x00\x00\x00\x64\xA1\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x83\xEC\x5C\x53\x8B\x5C\x24\x74\x55\x8B\x6C\x24\x74\x56\x57\x53\x55\xB9\x00\x00\x00\x00", "???????xx????xxxx????xxxxxxxxxxxxxxxxxx????"},
-        {"LobbyClientEndScreen", "\x64\xA1\x00\x00\x00\x00\x6A\xFF\x68\x00\x00\x00\x00\x50\x64\x89\x25\x00\x00\x00\x00\x53\x56\x57\x8B\x7C\x24\x1C\x6A\x01\x57\xB9\x00\x00\x00\x00\xE8\x00\x00\x00\x00\x8D\x87\x00\x00\x00\x00\x50\x33\xDB\x68\x00\x00\x00\x00\x53", "??????xxx????xxxx????xxxxxxxxxxx????x????xx????xxxx????x"},
-        {"HostLobbyPacket", "\x83\xEC\x10\x8B\x44\x24\x1C\x83\xF8\x02\x53\x8B\xD9\x89\x5C\x24\x04\x0F\x82\x00\x00\x00\x00\x55\x8B\x6C\x24\x20\x0F\xB7\x4D\x00\x85\xC9\x56\x57\x0F\x84\x00\x00\x00\x00\x83\xF9\x10\x0F\x84\x00\x00\x00\x00\x83\xF9\x1A\x74\x18", "???????xxxxxxxxxxxx????xxxxxxxxxxxxxxx????xxxxx????xxxxx"},
-    };
-    for (auto &x : p)
-        if (!(x.at = find(x.name, (const BYTE *)x.pat, x.mask))) return false;
-    g_sendGreentext = (SendGreentext_t)p[0].at;
-    g_nick = *(const char **)(p[0].at + 0x4D);
-    void *hooks[][2] = {{p[1].at, (void *)&hookDisplay}, {p[2].at, (void *)&hookHostScreen},
-                        {p[3].at, (void *)&hookHostEndScreen}, {p[4].at, (void *)&hookClientScreen},
-                        {p[5].at, (void *)&hookClientEndScreen}, {p[6].at, (void *)&hookHostPacket}};
-    void **origs[] = {(void **)&origDisplay, (void **)&origHostScreen, (void **)&origHostEndScreen,
-                      (void **)&origClientScreen, (void **)&origClientEndScreen, (void **)&origHostPacket};
-    for (int i = 0; i < 6; i++)
-        if (MH_CreateHook(hooks[i][0], hooks[i][1], origs[i]) != MH_OK || MH_EnableHook(hooks[i][0]) != MH_OK) return false;
-    logf("lobby announcement active\n");
-    return true;
+static void __fastcall hookDrawScaled(void *disp, int edx, int x, int y, BYTE *bmp, int sx, int sy, int sw, int sh, DWORD flags) {
+    if (!g_haveTpl && bmp && readable(bmp, NOTE_HDR) >= NOTE_HDR && *(int *)(bmp + 0xC) == 8) {
+        memcpy(g_noteTpl, bmp, NOTE_HDR); g_haveTpl = true;
+        logf("notes: bitmap header from a HUD blit (%dx%d)\n", *(int *)(bmp + 0x14), *(int *)(bmp + 0x18));
+    }
+    notesDraw(disp);   // the HUD blits come every picture (also in replays)
+    origDrawScaled(disp, edx, x, y, bmp, sx, sy, sw, sh, flags);
 }
-
-// ---------------------------------------------------------------- in-game announcement (always on)
-// The lobby line can scroll by unseen in a busy room. So wkMinimal also says it once in the game itself, as a
-// normal chat line from this player – the same message the game builds when you type something and press Enter
-// (OnChatInput 0x52B730, 3.8.1). It goes through the game's own message queue, so every player sees it and it is
-// part of the replay.
-//   ProcessInput (0x5305E0, 3.8.1; EAX = game runtime, no stack arguments – WormForge PROCESS_INPUT) runs every
-//   frame of a match, right before W:A collects the local input. The chat queue is runtime+0x28 (wkRealTime calls
-//   it chatFifo; checked: 0x52CB17 mov eax,[esi+0x28]); world = [runtime+0x488] (WormForge: GameRuntime.world).
-//   Until 2026-12-12 wkMinimal hooked process_chat (0x52C140) instead – that one runs only while the chat is used:
-//   in one game the announcement came at frame 10189, in short games never (found with wkBallisticHistory).
-//   The line itself is built and sent by the game's OnChatInput (see announceTick) – no hand-made message.
-//   world+0x5CC = frame counter; world+0x7EF0 = recorded frame, -1 while a replay plays back (WormForge) – the
-//   replay already holds the line, so nothing is sent then.
-static BYTE *g_onChatInput = nullptr;
-// Chat queue drain (0x52B450, 3.8.1): __stdcall(runtime, this machine, chat queue), ret 0xC – takes every chat line
-// out of the queue, puts it into the game's message FIFO (→ replay) and shows it. W:A calls it only while the chat
-// box is open (runtime+0x410): offline in the input step 0x52CAF0, online in GamenetMain 0x52DCC0 (there after
-// copying the queue to the network). Test 2026-12-12: offline with the chat box closed our line stayed in the queue –
-// not shown, not in the replay (3 of 8 hotseat games). So offline wkMinimal drains it itself, exactly like the game.
-static BYTE *g_chatDrain = nullptr;
-
-static void announceTick(BYTE *runtime, const char *via, int minFrame) {
-    if (!runtime || readable(runtime + 0x488, 4) < 4 || readable(runtime + 0x28, 4) < 4) return;
-    void *queue = *(void **)(runtime + 0x28);
-    static BYTE *world0 = nullptr;
-    static int lastFrame = 0;
+static void installDrawScaled() {
     static bool done = false;
-    BYTE *world = *(BYTE **)(runtime + 0x488);
-    if (!world || readable(world, 0x7EF4) < 0x7EF4 || !queue) return;
-    int frame = *(int *)(world + 0x5CC);
-    static DWORD genAtStart = 0;
-    if (world != world0 || frame < lastFrame) {   // a new game (or a new replay)
-        // Reset only if the worm hook has not done it since the last game started (DDGame at the same address).
-        if (world0 && g_matchGen == genAtStart) newMatch(g_matchDD, "game restarted");
-        genAtStart = g_matchGen;
-        world0 = world; done = false;
-        logf("game: started (frame %d, recorded frame %d)\n", frame, *(int *)(world + 0x7EF0));
-    }
-    lastFrame = frame;
-    // Send after a second of the match (frame 50, like WormForge), once every machine is in it. The worm render
-    // hook waits longer (minFrame 150): it runs after the frame has advanced, so it always saw frame 50 first – and
-    // offline a line queued from there was lost now and then (test 2026-12-12: 1 of 5 hotseat games without the
-    // line in the replay). ProcessInput is where W:A collects the input, so it gets the first chance.
-    if (done || frame < minFrame) return;
+    if (done || !g_display || !g_notesOn || g_ega.empty()) return;
     done = true;
-    if (*(int *)(world + 0x7EF0) < 0) { logf("game: replay playback – no announcement\n"); return; }
-    // Let the game build and send the line itself, exactly as if the player had typed it and pressed Enter
-    // (OnChatInput 0x52B730, 3.8.1: EAX = text, ECX = runtime, stack: chat queue; ret 4 – as WormForge's post_chat).
-    // Live test 2026-12-12: our own PlayerChat message in the queue arrived only from the machine whose turn it
-    // was – a client that wasn't on turn was never heard. Typed chat works at any time.
-    char text[] = "[wkMinimal] I'm using a research WormKit that draws hitboxes and shows what "
-                         "waves and decoration hide. Not for fair games!";
-    void *ring = queue;
-    BYTE *rt = runtime;
-    char *t = text;
-    asm volatile("push %2\n\tcall *%3" : "+a"(t), "+c"(rt) : "r"(ring), "r"(g_onChatInput) : "edx", "memory", "cc");
-    // Offline = no network object (world+0x1C == 0, as 0x52CAF0 checks). Online the game's own path also sends the
-    // line to the others – there we leave it alone (online replays always had the line).
-    bool offline = *(void **)(world + 0x1C) == nullptr;
-    bool chatOpen = *(int *)(runtime + 0x410) != 0;
-    int pending = readable((BYTE *)queue + 0x18, 4) >= 4 ? *(int *)((BYTE *)queue + 0x18) : 0;
-    if (offline && !chatOpen && pending && g_chatDrain) {
-        BYTE *info = *(BYTE **)(world + 0x24);
-        int me = info && readable(info + 0xD9DC, 1) ? *(signed char *)(info + 0xD9DC) : 0;
-        typedef int(__stdcall *ChatDrain_t)(BYTE *, int, void *);
-        ((ChatDrain_t)g_chatDrain)(runtime, me, queue);
-        logf("game: chat box closed, offline – drained the chat queue (%d line(s)) like the game does\n", pending);
+    void *fn = (*(void ***)g_display)[0x50 / 4];
+    if (MH_CreateHook(fn, (void *)&hookDrawScaled, (void **)&origDrawScaled) == MH_OK && MH_EnableHook(fn) == MH_OK)
+        logf("notes: display DrawScaled hooked at 0x%08lX\n", (DWORD)fn);
+    else logf("notes: DrawScaled hook FAILED – no on-screen notes\n");
+}
+static void installNotes(const std::string &dir, const std::string &ini) {
+    g_notesOn = GetPrivateProfileIntA("Notes", "Enabled", 1, ini.c_str());
+    g_noteMs = GetPrivateProfileIntA("Notes", "Seconds", 4, ini.c_str()) * 1000;
+    g_noteHello = GetPrivateProfileIntA("Notes", "Hotkeys", 1, ini.c_str());
+    {   char k[32]; GetPrivateProfileStringA("Notes", "Mode", "on", k, sizeof k, ini.c_str());
+        g_noteMode = !_stricmp(k, "off") ? 0 : !_stricmp(k, "brief") ? 1 : 2;
+        GetPrivateProfileStringA("Notes", "Key", "Ctrl+I", k, sizeof k, ini.c_str()); g_keyNotes = parseKey(k); strncpy(g_keyNotesName, k, 31); }
+    if (!g_notesOn) { logf("notes: off\n"); return; }
+    char buf[MAX_PATH];
+    GetPrivateProfileStringA("Notes", "Colour", "C0C0C0", buf, sizeof buf, ini.c_str());
+    { DWORD rgb = strtoul(buf, nullptr, 16); g_noteRgb = (rgb >> 16 & 0xFF) | (rgb & 0xFF00) | (rgb & 0xFF) << 16; }
+    GetPrivateProfileStringA("Notes", "Font", "wkMinimal\\ibm-ega-8x14.bin", buf, sizeof buf, ini.c_str());
+    std::string fp = buf;
+    if (fp.size() < 2 || (fp[1] != ':' && fp[0] != '\\' && fp[0] != '/')) fp = dir + "\\" + fp;
+    if (FILE *f = fopen(fp.c_str(), "rb")) {
+        g_ega.assign(256 * 14, 0);
+        size_t got = fread(g_ega.data(), 1, g_ega.size(), f); fclose(f);
+        if (got != g_ega.size()) g_ega.clear();
     }
-    logf("game: announced in game chat (frame %d, trigger %s, via OnChatInput)\n", frame, via);
-}
-extern "C" void __cdecl onProcessInput(BYTE *runtime) { announceTick(runtime, "ProcessInput", 50); }
-// Second trigger, from the worm render hook (every frame on EVERY machine). Live test 2026-12-12: ProcessInput
-// apparently runs only on the machine whose turn it is – the client announced in round 1 never, in round 2 after
-// 6.4 s (its first turn). Here the runtime comes from the global game session: [G_GAME_SESSION] + 0xA0
-// (WormForge, re/Signatures.toml + offsets.rs, MIT; 0x7A0884 in 3.8.1). Fallback only: it sends from frame 150 on
-// if ProcessInput has not sent by then.
-static BYTE **g_gameSession = nullptr;
-static void announceFromRender() {
-    if (!g_gameSession || readable((BYTE *)g_gameSession, 4) < 4) return;
-    BYTE *session = *g_gameSession;
-    if (!session || readable(session + 0xA0, 4) < 4) return;
-    announceTick(*(BYTE **)(session + 0xA0), "worm render", 150);
-}
-// ProcessInput keeps EAX (runtime) for itself: save every register, call the C function, go on in the original.
-extern "C" void hookProcessInput();
-extern "C" void *g_origProcessInput;
-void *g_origProcessInput = nullptr;
-asm(R"(
-.intel_syntax noprefix
-.globl _hookProcessInput
-_hookProcessInput:
-    pushfd
-    pushad
-    push eax
-    call _onProcessInput
-    add  esp, 4
-    popad
-    popfd
-    jmp  dword ptr [_g_origProcessInput]
-.att_syntax
-)");
-
-static bool installGameAnnounce() {
-    BYTE *input = find("ProcessInput", (const BYTE *)"\x00\x00\x00\x00\x00\x00\x53\x56\x8B\xF0\x33\xDB\x39\x9E\x70\x02\x00\x00\x74\x00\x38\x9E\x90\x04\x00\x00\x75\x00\x8B\x86\x64\x02",
-                       "??????xxxxxxxxxxxxx?xxxxxxx?xxxx");
-    BYTE *gs = find("GameSession", (const BYTE *)"\x75\x49\x80\x3D\x00\x00\x00\x00\x00\x74\x29\xA1\x00\x00\x00\x00\x85\xC0\x74\x0A\x83\x78\x2C\x00\x75\x04\x33\xC0\xEB\x05\xB8\x01\x00\x00\x00\x33\xC9\x85\xC0\x0F",
-                    "xxxx????xxxx????" "xxxxxxxxxxxxxxxxxxxxxxxx");   // 40 bytes
-    // OnChatInput (pattern from wkRealTime, WTFPL; leading bytes wildcards: wkHatFun hooks it too)
-    g_onChatInput = find("OnChatInput", (const BYTE *)"\x81\xEC\x00\x00\x00\x00\x55\x56\x57\x8B\xF8\x8A\x07\x84\xC0\x8B\xF1\x0F\x84\x00\x00\x00\x00\x3C\x2F\x0F\x85\x00\x00\x00\x00\x8D\x44\x24\x40",
-                         "??????xxxxxxxxxxxxx????xxxx????xxxx");
-    g_chatDrain = find("ChatDrain", (const BYTE *)"\x81\xEC\x10\x04\x00\x00\x53\x8B\x9C\x24\x20\x04\x00\x00\x55\x33\xED\x39\x6B\x18\x56\x57\x75\x12",
-                       "xxxxxxxxxxxxxxxxxxxxxxxx");
-    if (!input || !g_onChatInput || !gs || !g_chatDrain) return false;
-    g_gameSession = *(BYTE ***)(gs + 12);           // "mov eax, [G_GAME_SESSION]" – the operand is its address
-    logf("game session pointer at 0x%08lX\n", (DWORD)g_gameSession);
-    if (MH_CreateHook(input, (void *)&hookProcessInput, &g_origProcessInput) != MH_OK || MH_EnableHook(input) != MH_OK)
-        return false;
-    logf("in-game announcement active (ProcessInput 0x%08lX + worm render, OnChatInput 0x%08lX)\n", (DWORD)input, (DWORD)g_onChatInput);
-    return true;
+    logf("notes: font %s %s\n", fp.c_str(), g_ega.empty() ? "missing – no on-screen notes" : "loaded");
 }
 
-static std::string dllDir(HINSTANCE self) {
-    char path[MAX_PATH] = "";
-    GetModuleFileNameA(self, path, sizeof path);
-    std::string p(path);
-    size_t slash = p.find_last_of("\\/");
-    return slash == std::string::npos ? "." : p.substr(0, slash);
+// ---------------------------------------------------------------- fairness announcement (wkCommon)
+static void onMinimalGameStart(BYTE *, BYTE *, int frame, bool subsequent, void *) {
+    static DWORD genAtStart = 0;
+    // Reset only if the worm hook has not done it since the last game started (DDGame at the same address).
+    // And only at a real start: aik's live game 2026-12-13 got a "restart" at frame 15641 of a running match – the
+    // reset classified the land a second time on the already recoloured palette and painted the crater rims (no
+    // collision) as land: grey land that worms fell through. A new game starts near frame 0.
+    if (subsequent && g_matchGen == genAtStart) {
+        if (frame < 500) newMatch(g_matchDD, "game restarted");
+        else logf("game: \"restart\" at frame %d of a running match ignored (no reset)\n", frame);
+    }
+    genAtStart = g_matchGen;
 }
 
 BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     if (reason != DLL_PROCESS_ATTACH) {
-        if (reason == DLL_PROCESS_DETACH && g_log) fclose(g_log);
+        if (reason == DLL_PROCESS_DETACH) wk::logClose();
         return TRUE;
     }
-    std::string dir = dllDir(self), ini = dir + "\\wkMinimal.ini";
+    std::string dir = wk::dllDir(self), ini = dir + "\\wkMinimal.ini";
+    g_iniPath = ini; g_dllDir = dir;
     if (!GetPrivateProfileIntA("General", "Enabled", 1, ini.c_str())) return TRUE;
     char logDir[MAX_PATH] = "";   // development: keep the log out of the game folder
     GetPrivateProfileStringA("General", "LogDir", dir.c_str(), logDir, sizeof logDir, ini.c_str());
     // development (LogDir set): one log per process – two test instances share the ini and LogDir
     bool devLog = GetPrivateProfileIntA("General", "LogPerProcess", 0, ini.c_str()) != 0;
     std::string logName = devLog ? "\\wkMinimal-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount() % 100000) + ".log" : "\\wkMinimal.log";
-    g_log = fopen((std::string(logDir) + logName).c_str(), "w");
+    wk::logOpenPath((std::string(logDir) + logName).c_str());
     char waves[16] = "", water[16] = "", buf[32] = "";
     GetPrivateProfileStringA("Water", "Waves", "all", waves, sizeof waves, ini.c_str());
     GetPrivateProfileStringA("Water", "Water", "line", water, sizeof water, ini.c_str());
@@ -1732,12 +2060,16 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
     bool waveHook = _stricmp(waves, "off") != 0;
     g_minLayer = 0;
 
-    HMODULE exe = GetModuleHandleA(nullptr);
-    auto nt = (PIMAGE_NT_HEADERS)((BYTE *)exe + ((PIMAGE_DOS_HEADER)exe)->e_lfanew);
-    g_base = (BYTE *)exe;
-    g_size = nt->OptionalHeader.SizeOfImage;
+    wk::peImageRange(g_base, g_size);
     if (MH_Initialize() != MH_OK) { logf("MinHook init failed\n"); return TRUE; }
-    if (!installAnnounce() || !installGameAnnounce()) {   // no announcement → no wkMinimal at all
+    wk::AnnounceConfig ac{};
+    ac.moduleName = "wkMinimal";
+    ac.lobbySuffix = "is using wkMinimal: a research WormKit that draws hitboxes instead of graphics "
+                     "and shows what waves and decoration hide. Not for fair games!";
+    ac.gameText = "[wkMinimal] I'm using a research WormKit that draws hitboxes and shows what "
+                  "waves and decoration hide. Not for fair games!";
+    ac.onGameStart = &onMinimalGameStart;
+    if (!wk::installAnnounce(ac)) {   // no announcement → no wkMinimal at all
         logf("lobby or game chat functions not found – wkMinimal stays OFF (it must be able to tell other players)\n");
         MH_DisableHook(MH_ALL_HOOKS);
         return TRUE;
@@ -1761,18 +2093,25 @@ BOOL WINAPI DllMain(HINSTANCE self, DWORD reason, LPVOID) {
         GetPrivateProfileStringA("Objects", "Layer", "20000", buf, sizeof buf, ini.c_str());
         g_objLayer = strtoul(buf, nullptr, 16);
         g_craterMode = GetPrivateProfileIntA("Objects", "Crater", 1, ini.c_str());
+        g_ringsExtra = GetPrivateProfileIntA("Objects", "DamageRings", 0, ini.c_str());
+        {   char rc[16]; GetPrivateProfileStringA("Objects", "RestColour", "76240A", rc, sizeof rc, ini.c_str());
+            DWORD v = strtoul(rc, nullptr, 16); g_restRGB = (v >> 16 & 0xFF) | (v & 0xFF00) | (v & 0xFF) << 16; }
+        {   char k[32]; GetPrivateProfileStringA("Objects", "KeyRings", "Ctrl+R", k, sizeof k, ini.c_str()); g_keyRings = parseKey(k); strncpy(g_keyRingsName, k, 31); }
         g_gasMode = GetPrivateProfileIntA("Objects", "Gas", 1, ini.c_str());
         g_fireMode = GetPrivateProfileIntA("Objects", "Fire", 1, ini.c_str());
-        g_trailProj = GetPrivateProfileIntA("Trails", "Projectiles", 0, ini.c_str());
+        g_trailProj = GetPrivateProfileIntA("Trails", "Projectiles", 1, ini.c_str());
         g_trailWorms = GetPrivateProfileIntA("Trails", "Worms", 0, ini.c_str());
         g_trailLength = GetPrivateProfileIntA("Trails", "Length", 0, ini.c_str());
         {   char k[32]; GetPrivateProfileStringA("Trails", "Keep", "turn", k, sizeof k, ini.c_str());
             g_trailKeepTurns = !_stricmp(k, "all") ? 0 : !_strnicmp(k, "turns:", 6) ? atoi(k + 6) : 1;
             if (g_trailKeepTurns < 0) g_trailKeepTurns = 1;
-            GetPrivateProfileStringA("Trails", "KeyWhat", "Ctrl+T", k, sizeof k, ini.c_str()); g_keyWhat = parseKey(k);
-            GetPrivateProfileStringA("Trails", "KeyKeep", "Ctrl+Shift+T", k, sizeof k, ini.c_str()); g_keyKeep = parseKey(k);
+            GetPrivateProfileStringA("Trails", "KeyWhat", "Ctrl+T", k, sizeof k, ini.c_str()); g_keyWhat = parseKey(k); strncpy(g_keyWhatName, k, 31);
+            GetPrivateProfileStringA("Trails", "KeyKeep", "Ctrl+Shift+T", k, sizeof k, ini.c_str()); g_keyKeep = parseKey(k); strncpy(g_keyKeepName, k, 31);
             logf("wkMinimal – Trails: projectiles %d worms %d length %d keep %s (%d turns, 0 = all)\n", g_trailProj, g_trailWorms, g_trailLength, k, g_trailKeepTurns); }
         logf("wkMinimal – Objects=%s ObjectColour=%06lX Layer=%lX Crater=%d Gas=%d\n", m, rgb, g_objLayer, g_craterMode, g_gasMode); }
+    installNotes(dir, ini);
+    g_renderReserve = GetPrivateProfileIntA("Display", "RenderReserve", 4096, ini.c_str());
+    g_viewMargin = GetPrivateProfileIntA("Display", "ViewMargin", 64, ini.c_str());
     g_research = GetPrivateProfileIntA("Research", "Objects", 0, ini.c_str());
     g_renderDemo = GetPrivateProfileIntA("Research", "RenderDemo", 0, ini.c_str());
     g_demoRamp = GetPrivateProfileIntA("Research", "RenderDemoRamp", 40, ini.c_str());

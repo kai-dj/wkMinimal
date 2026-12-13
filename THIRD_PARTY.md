@@ -89,6 +89,18 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
+## IBM EGA 8×14 font
+
+`data/ibm-ega-8x14.bin` (shipped as `wkMinimal\ibm-ega-8x14.bin`), used for the on-screen notes: from *The Ultimate
+Oldschool PC Font Pack* v2.2 by **VileR** (https://int10h.org/oldschool-pc-fonts/), file `Bm437_IBM_EGA_8x14.FON`,
+licensed **CC BY-SA 4.0** (`data/LICENSE-font.txt`). Converted unchanged to 256 × 14 raw bytes; the converted file stays
+under CC BY-SA 4.0.
+
+## wkcommon
+
+`third_party/wkcommon/` – aik's shared WormKit helpers, MIT like this repository (copy kept in each repository). The
+announcement code in it uses the patterns credited below.
+
 ## rm-rf-worms WormKits (wkTerrainSync, wkRealTime, wkJellyWorm)
 
 Byte patterns used to find some of the hooked game functions were taken from these modules by

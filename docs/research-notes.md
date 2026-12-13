@@ -179,3 +179,28 @@ Tested headless on `2026-12-03 18.26.55 [Offline] …` (bow, girders, mines, oil
 - worm hitbox → worm as a white shape (replace the worm sprites at load time or skip + draw);
 - projectiles as red circles of `collision_radius`;
 - (land: flat colour done in step 2 – no outline wanted)
+
+## 2026-12-13: explosions, collision mask, render budget (summary, W:A 3.8.1 CD)
+
+- **Collision mask**: `Landscape (DDGame+0x20) + 0x914`, CBitmap, 1 bit per pixel, **LSB first**, pitch = width / 8.
+  The land picture (`+0x910`, 8 bit) is drawn, the mask is what's solid; they differ at crater rims (soil texture
+  painted partly on solid land, mostly where land is gone) and on some maps at decorative pixels. `Land=flat` now
+  copies the mask into the picture every other frame (display only – the masks after a whole replay were bit-identical
+  with and without it).
+- **Crater**: landscape vtable `0x66B208` +8 = `0x57C820` `__thiscall(land, size, x, y)`. size ≤ 100: one of 16
+  precomputed stamps (`Landscape+0x8 + (size·15/100)·4`, 23×23 … 211×211) = hole + 5-px painted rim; measured hole
+  radius 50 → 49, 60 → 62, 90 → 87, 100 → 100. size > 100 (game version > 5): a circle of radius size (max 200).
+- **Damage + push**: `0x4FF390` – `R = (m·size + 2) · 2 px`, Euclidean distance to the object centre (DDGame+0x5C4 =
+  vector normalisation 0x5755D0 / 0x575590 by version), amount `size · (R − d) / R` added to the object's +0xD4 and used
+  for the push as well → no push-only zone. `0x5506F0` (Manhattan, `(m·size + 1) · 4`) moves something with position
+  at +0x40/+0x44 – probably visual particles.
+- **Double Damage**: utility (fire type 4 / 0x13 → `0x51E8C0`) toggles bit 4 in the team flag word
+  `DDGame+0x4628 + team·0x51C` (bit 0 low gravity, 1 fast walk, 2 laser sight, 3 invisibility, 5 crate spy). At turn
+  start (`0x55FDA0`) or on use, the game sets the global multiplier `DDGame+0x5F0 = 2`; turn end → 1. Applied on impact:
+  crater (`0x506120` passes 0x5F0·size), worm damage (`CTaskWorm::Message 0x510B40`, after the falloff), push,
+  close combat (`0x51DCF0`), CPU estimate (`0x54A130`). Global for the turn – mines and drums too.
+- **Dud mines** (`CTaskMine` message `0x5072E0`): when the fuse ends with a worm within 2·power + 10, duds on in the
+  scheme and the game's random number says so → +0x138 = 1, fuse/triggered 0, trigger range +0x120 = −1 → never again.
+- **Render budget**: the render queue holds 65 220 bytes (polyline = 0x1C + 12·points). wkMinimal hooks the root task's
+  message (3.8.1: CTurnGame, `0x55DC00`) and draws its optional lines after the game's own, by priority. Camera centre
+  `DDGame+0x8CEC/+0x8CF0` (16.16), view size `DDGame+0x77AC/+0x77B0` (from WormForge).

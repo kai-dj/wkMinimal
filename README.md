@@ -66,7 +66,7 @@ A proof of concept that grew step by step (each step tested in game, notes in
 | step | what | state |
 |---|---|---|
 | 1 | waves and bubbles hidden, water fill → one line + 45° hatching | ✓ tested |
-| 2 | land in one flat colour (palette #3), crater rims dark, sky stays | ✓ tested |
+| 2 | land in one flat colour, drawn straight from the collision mask (pixel-exact: what you see is solid); crater rims hidden | ✓ tested (replay export) |
 | 3 | lowest detail level forced, new land (girders, arrows) grey | ✓ tested |
 | 3 | mines, projectiles, arrows, oil drums, crates as their collision masks | ✓ tested |
 | 3 | worms as their 9×16 mask in team colour, aim stripe that grows with the charge | ✓ tested |
@@ -74,28 +74,51 @@ A proof of concept that grew step by step (each step tested in game, notes in
 | 4 | invisible worms as outline, poisoned worms marked | ✓ tested |
 | 4 | gas cloud = its real poison area (diamond), fire = its burn area (square, heat colours), oil drum fills with heat | ✓ tested |
 | 4 | crates by type, air strike plane as a box, placement preview | ✓ tested |
-| 4 | mine trigger zone (diamond, distance 48), explosion rings (dashed = possible, solid = happening) + fill | experimental – see below |
-| 4 | trails behind projectiles / worms (`[Trails]`, hotkeys Ctrl+T, Ctrl+Shift+T) | ✓ tested |
+| 4 | mine trigger zone (diamond, distance 48); resting mines/drums in a dark red, dud mines grey without ring | ✓ tested (dud: replay export) |
+| 4 | explosion rings = the hole the land loses (measured), Double Damage ×2 with a 2-px line; damage/push area dashed (Ctrl+R) | ✓ replay export, live partly |
+| 4 | trails behind projectiles / worms (`[Trails]`, hotkeys Ctrl+T, Ctrl+Shift+T), thinned, kept within the render budget | ✓ tested |
+| 4 | on-screen notes top left (EGA font) for every in-game toggle (Ctrl+I: on / brief / off) | ✓ tested |
 | – | lobby announcement | ✓ entering a room tested online; on player join untested |
 | – | game chat announcement (also in the replay) | ✓ online + offline + chat box closed |
 
-**Published as is – the explosion research is not finished.** The rings show the radius the game passes
-to its explosion, but it's not cross-checked yet whether that matches the crater in every case (scheme
-strengths, charge), whether there is a wider push/shock-wave radius without damage (or damage without land
-removal), and why a mine sometimes seems to explode twice a few pixels apart. Treat the rings as "close,
-probably right", not as a measuring tool. If you find out more, issues are welcome.
+**Published as is – alpha.** The explosion rings are now measured against the game's collision mask (see Changes),
+but not every weapon and scheme setting is cross-checked, and only one map was measured in detail. Treat them as
+"very close", not as a certified measuring tool. If you find a case where they are off, issues are welcome.
 
 Also open: team colours are not exact yet, no indicator for maximum charge, no marker for the active
 worm, parachute/jetpack states have no minimal indicator, mine fuse number is lost, hats from
-[wkHatFun](https://github.com/kai-dj/wkHatFun) disappear with the worm sprites. Drawing a lot (many
-mines + fire + long trails) can hit W:A's render queue limit (~64 KB per frame) – then worms or labels
-drawn later vanish for that frame.
+[wkHatFun](https://github.com/kai-dj/wkHatFun) disappear with the worm sprites. W:A's render queue holds ~64 KB per
+frame; wkMinimal now draws its optional lines last and only as far as they fit (a note says when something was
+left out), but W:A's own drawing plus many mines and fires can still fill it.
 
 A ready-built DLL is on the [releases page](https://github.com/kai-dj/wkMinimal/releases) – building
 it yourself was only a hurdle, not a safeguard (the announcement is). No support promises – it's a
 playground.
 
 ## Changes
+
+**2026-12-13 – 0.2.0-alpha (as is):**
+- **Land drawn from the collision mask** (`Land=flat`): the game paints crater rims with its soil texture – partly on
+  land that stays solid, mostly where the land is gone – and some maps have picture pixels without collision. Now the
+  picture is exactly the collision mask (`Landscape+0x914`, 1 bit per pixel). Crater rims are hidden by default
+  (`HoleColour=000000`). Frayed edges you see are real.
+- **Fix: grey land that worms fell through**: in one live game the start-of-game detection fired again in the middle of
+  a match, and the land colours were classified a second time on the already recoloured palette. A reset now needs a
+  real new game (frame < 500); the cause of the false alarm is logged.
+- **Explosion rings measured**: solid ring = the hole (size 50 → 49 px, 90 → 87, 100 → 100; the game's 16 hole stamps
+  include a 5-px painted rim without collision). **Double Damage** is a global ×2 for the whole turn of the team that
+  used it, applied when something explodes (crater, damage, push – also mines and drums blowing up in that turn); rings
+  then ×2 with a 2-px line. **Damage + push** share one radius, `(m·size + 2) · 2` px to the object's centre, falling
+  off linearly – there is no push-only shock wave. Shown dashed with Ctrl+R.
+- **Render budget**: trails, explosion fill and water hatching are drawn at the end of each picture, by priority, only
+  what is on screen, and only as much as fits; trails are thinned (Ramer–Douglas–Peucker). Whole matches with all
+  trails kept now stay without dropouts in the tests.
+- **On-screen notes** (top left, IBM EGA font by VileR, CC BY-SA 4.0): every in-game toggle says what it switched to;
+  Ctrl+I cycles on / brief / off.
+- Mines/drums at rest in a dark red (`RestColour`), dud mines (they never go off again) light grey without ring.
+- Defaults: trails for projectiles, this turn only. The shared code (announcement, log, scan) now lives in
+  `third_party/wkcommon/`.
+
 
 **2026-12-12 (evening) – "under the hood" update + chat fix, first release:**
 - **Game chat announcement missing offline when the chat box stayed closed**: W:A moves chat lines from
@@ -125,7 +148,7 @@ playground.
 ## Building and installing
 
 Easiest: the zip from the [releases page](https://github.com/kai-dj/wkMinimal/releases) – put
-`wkMinimal.dll` and `wkMinimal.ini` next to `WA.exe`, enable *Options → Advanced → Load WormKit
+`wkMinimal.dll`, `wkMinimal.ini` and the folder `wkMinimal\` (font for the notes) next to `WA.exe`, enable *Options → Advanced → Load WormKit
 modules*. Windows may need the [Universal C Runtime](https://support.microsoft.com/help/2999226)
 (already there on Windows 10/11).
 
@@ -135,7 +158,7 @@ To build it yourself you need mingw-w64 (32 bit) and the [MinHook](https://githu
 MINHOOK_DIR=/path/to/minhook ./build.sh        # → build/wkMinimal.dll
 ```
 
-Copy `build/wkMinimal.dll` and `config/wkMinimal.ini` next to `WA.exe`, enable *Options → Advanced →
+Copy `build/wkMinimal.dll`, `config/wkMinimal.ini` and `data/*` (as folder `wkMinimal\`) next to `WA.exe`, enable *Options → Advanced →
 Load WormKit modules*. Every part can be switched in the ini (`Water=normal`, `Land=normal`,
 `Mode=normal` …); `Enabled=0` turns it off. The log `wkMinimal.log` lands next to the DLL.
 Only tested under Wine/Proton on Linux.
